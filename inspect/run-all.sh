@@ -23,6 +23,7 @@ GATES=(
   wallet-test           # encodings + BIP32 + watch/balance + build/sign/verify
   wallet-store-test     # wallet persistence (incl. encrypted)
   rpc-wallet-test       # wallet-backed JSON-RPC
+  rpc-http-test         # the JSON-RPC HTTP server vs curl + Python http.client; control socket
   taproot-script-test   # BIP341 taproot script-path spends
   mempool-test          # policy + RBF + eviction + on-block + persistence
   blockstore-test       # append-only block store + torn-tail recovery

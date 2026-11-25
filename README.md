@@ -91,8 +91,8 @@ bin/cl-consensus.lisp   run the daemon
 
 ## Dependencies
 
-Pure SBCL + a few Quicklisp libs (`ironclad`, `usocket`, `bordeaux-threads`,
-`hunchentoot`) — **plus companion repos** that are not yet on Quicklisp:
+Pure SBCL + `bordeaux-threads` from Quicklisp — **plus companion repos** that are not
+yet on Quicklisp (`cl-transport` supplies the sockets and the JSON-RPC HTTP server):
 `secp256k1-fast` (the crypto), `pagetree` (the disk-backed UTXO store) and
 `json-simple` (JSON for RPC).
 They're vendored as git submodules under `deps/`, so clone recursively:

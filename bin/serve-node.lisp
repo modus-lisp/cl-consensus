@@ -8,10 +8,8 @@
 ;;;; does) to a :tree over the cl-consensus checkout and its deps — no hardcoded paths.
 (require :asdf)
 
-;; Build hunchentoot WITHOUT its cl+ssl/OpenSSL SSL support: the RPC is a plain HTTP
-;; easy-acceptor (no HTTPS) and cl-tor's TLS is seal (pure CL), so the node is FFI-free.
-;; Must precede the first load so hunchentoot compiles without the dependency.
-(pushnew :hunchentoot-no-ssl *features*)
+;; The RPC is cl-transport/http-server (plain HTTP, no hunchentoot, so no cl+ssl) and
+;; cl-tor's TLS is seal (pure CL), so the node is FFI-free.
 
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
 

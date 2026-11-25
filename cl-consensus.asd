@@ -6,7 +6,8 @@
                 script test suite."
   :version "0.1.0"
   :license "MIT"
-  :depends-on ("natrium" "secp256k1-fast" "pagetree" "usocket" "bordeaux-threads" "json-simple" "hunchentoot" "cl-transport")
+  :depends-on ("natrium" "secp256k1-fast" "pagetree" "bordeaux-threads" "json-simple" "cl-transport"
+               "cl-transport/sockets" "cl-transport/http-server")
   :serial t
   :components
   ((:module "src"

@@ -4,7 +4,7 @@
 ;;;; peer's getaddr reply, then dial N live connections for parallel IBD download.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-bsd-sockets))             ; libc resolver (usocket's hangs here)
+  (require :sb-bsd-sockets))             ; libc resolver (usocket's hung here)
 
 (defpackage #:cl-consensus.discovery
   (:use #:cl)

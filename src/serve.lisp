@@ -15,7 +15,7 @@
                     (#:w #:cl-consensus.wire) (#:blk #:cl-consensus.block)
                     (#:bs #:cl-consensus.blockstore) (#:mp #:cl-consensus.mempool)
                     (#:tx #:cl-consensus.tx) (#:u #:cl-consensus.utxo)
-                    (#:bt #:bordeaux-threads))
+                    (#:bt #:bordeaux-threads) (#:sock #:cl-transport.sockets))
   (:export #:parse-getheaders #:build-headers-message #:serve-getheaders
            #:parse-getdata #:serve-getdata #:*block-store*
            #:build-inv-message #:announce-block #:*max-relay-advance*
@@ -261,15 +261,15 @@
     (bt:make-thread
      (lambda ()
        (handler-case
-           (let ((sock (usocket:socket-listen host port :reuse-address t
-                                              :element-type '(unsigned-byte 8))))
+           (let ((listener (sock:tcp-listen :host host :port port :backlog 64)))
              (format t "~&[serve] listening for inbound peers on ~a:~d~%" host port) (force-output)
              (loop
                (handler-case
-                   (let ((conn (usocket:socket-accept sock :element-type '(unsigned-byte 8))))
+                   (let ((conn (sock:tcp-accept listener)))   ; NIL: an hour with no peer
                      (cond
+                       ((null conn))
                        ((>= (%reap-inbound) max-peers)
-                        (ignore-errors (usocket:socket-close conn)))      ; at cap: drop
+                        (sock:tcp-close conn :abort t))      ; at cap: drop
                        (t
                         (bt:make-thread
                          (lambda ()
@@ -282,7 +282,7 @@
                                  (force-output))
                              (serious-condition (e)
                                (format t "~&[serve] inbound handshake failed: ~a~%" e) (force-output)
-                               (ignore-errors (usocket:socket-close conn)))))
+                               (sock:tcp-close conn :abort t))))
                          :name "btc-accept"))))
                  (serious-condition (e)
                    (format t "~&[serve] accept error: ~a~%" e) (force-output)))))

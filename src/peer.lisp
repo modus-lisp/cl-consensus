@@ -13,6 +13,7 @@
   (:use #:cl)
   (:nicknames #:btc-peer)
   (:local-nicknames (#:w #:cl-consensus.wire) (#:bt #:bordeaux-threads) (#:tr #:cl-transport)
+                    (#:sock #:cl-transport.sockets)
                     (#:onion #:cl-consensus.onion))
   (:export
    #:peer #:peer-addr #:peer-version #:peer-subver #:peer-height
@@ -215,7 +216,7 @@
    Call this from a LONG-LIVED thread: in SBCL a read loop spawned inside an
    ephemeral worker thread dies when that worker exits, so a parallel dialer must
    dial with :DEFER-LOOP and hand the peers here from its (long-lived) collector."
-  ;; usocket set an INPUT timeout on the stream (from the connect :timeout); clear it
+  ;; the dialled stream may carry an INPUT timeout (from the connect :timeout); clear it
   ;; so the steady-state read loop blocks indefinitely for the next message instead of
   ;; dying on an idle gap (e.g. while IBD is backpressured).
   #+sbcl (ignore-errors (setf (sb-impl::fd-stream-timeout (peer-stream p)) nil))
@@ -282,7 +283,7 @@
       (unwind-protect
            (progn
              ;; --- handshake (synchronous, TIME-BOUNDED) ---
-             ;; A :tor gray-stream read has no socket input-timeout (unlike a usocket
+             ;; A :tor gray-stream read has no socket input-timeout (unlike a socket
              ;; stream), so bound the whole handshake here — otherwise a peer that
              ;; opens the stream but never sends `version` parks this call forever,
              ;; which on a :tor failover dial could wedge the UTXO-writer follow loop.
@@ -316,20 +317,18 @@
 
 (defun %inbound-addr (socket)
   "Best-effort dotted IP of an accepted SOCKET's remote end (for logging)."
-  (handler-case
-      (let ((a (usocket:get-peer-address socket)))
-        (if (vectorp a) (format nil "~{~a~^.~}" (coerce a 'list)) (format nil "~a" a)))
-    (serious-condition () "inbound")))
+  (or (ignore-errors (sock:tcp-peer socket)) "inbound"))
 
 (defun accept-peer (socket &key (services *advertised-services*)
                                 (start-height 0) (verbose nil))
-  "Wrap an ACCEPTED inbound TCP SOCKET as a live peer: complete the version/verack
+  "Wrap an ACCEPTED inbound TCP SOCKET (a cl-transport.sockets TCP-SOCKET, from
+   TCP-ACCEPT) as a live peer: complete the version/verack
    handshake in INBOUND order (read THEIR version first, then send ours advertising
    SERVICES + verack), clear the read timeout, and spawn the read loop.  Returns the
    live peer, or signals on a bad/!aborted handshake (caller closes the socket)."
-  (let* ((stream (usocket:socket-stream socket))
+  (let* ((stream (sock:tcp-socket-stream socket))
          (p (make-peer :host (%inbound-addr socket)
-                       :port (handler-case (usocket:get-peer-port socket) (serious-condition () 0))
+                       :port (or (ignore-errors (nth-value 1 (sock:tcp-peer socket))) 0)
                        :socket socket :stream stream :verbose verbose
                        :connected-at (get-universal-time))))
     (%inbound-handshake p services start-height)
@@ -380,16 +379,20 @@
   (setf (peer-alive p) nil)
   ;; tear down via the transport closer (outbound: direct/socks5/tor), else the raw
   ;; socket (inbound peers from ACCEPT-PEER have no closer).
+  ;; An inbound peer's socket is SHUT DOWN first, which wakes the read-loop parked in a
+  ;; blocking read (closing a descriptor does not, and on SBCL closing a stream another
+  ;; thread is reading races), then closed once that thread is out of it.
   (if (peer-closer p)
       (ignore-errors (funcall (peer-closer p)))
-      (ignore-errors (usocket:socket-close (peer-socket p))))
-  ;; The read-loop may be parked in a blocking read with the idle timeout cleared
-  ;; (see CONNECT-PEER); closing the socket from another thread does not reliably
-  ;; unblock that read, so join with a bounded timeout and move on rather than
-  ;; hang forever.  A leftover thread dies when its read finally errors / at exit.
+      (when (peer-socket p) (sock:tcp-shutdown (peer-socket p))))
+  ;; Join with a bounded timeout and move on rather than hang forever (an outbound
+  ;; transport's closer may not wake the read).  A leftover thread dies when its read
+  ;; finally errors / at exit.
   (when (and (peer-thread p) (bt:thread-alive-p (peer-thread p))
              (not (eq (peer-thread p) (bt:current-thread))))
     (ignore-errors (sb-thread:join-thread (peer-thread p) :timeout 3 :default nil)))
+  (when (and (null (peer-closer p)) (peer-socket p))
+    (sock:tcp-close (peer-socket p) :abort t))
   p)
 
 ;;; ----------------------------------------------------------------------------

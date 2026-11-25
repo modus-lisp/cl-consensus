@@ -7,7 +7,7 @@ process. **Harness here is version-controlled; per-node config stays out of the 
 | File | Role |
 |---|---|
 | `serve-node.sh` | Respawn supervisor. Sets up dep discovery, sources config, restarts sbcl on exit. |
-| `serve-node.lisp` | The launcher sbcl loads: builds hunchentoot FFI-free (`:hunchentoot-no-ssl`), loads `cl-consensus` (+ the optional pure-CL Tor provider when `ONION*`/`PEER_TRANSPORT=tor`), then calls `serve-node` with every parameter taken from the environment. |
+| `serve-node.lisp` | The launcher sbcl loads: loads `cl-consensus` (+ the optional pure-CL Tor provider when `ONION*`/`PEER_TRANSPORT=tor`), then calls `serve-node` with every parameter taken from the environment. |
 | `node.env.example` | Template for the **config** half — copy, edit, and point `NODE_ENV` at it. |
 
 ## Run
@@ -29,6 +29,6 @@ Override it in your config for a non-standard layout.
 
 ## FFI-free
 
-With the Tor stack on `seal` (pure-CL TLS) and hunchentoot built `:hunchentoot-no-ssl`
-(the RPC is plain HTTP), a node started this way maps **no** `libssl`/`libcrypto` — the
+With the Tor stack on `seal` (pure-CL TLS) and the RPC on cl-transport/http-server
+(plain HTTP, no hunchentoot), a node started this way maps **no** `libssl`/`libcrypto` — the
 whole node is Common Lisp, no OpenSSL/C-crypto FFI.

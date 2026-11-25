@@ -21,16 +21,19 @@
                     (#:enc #:cl-consensus.encoding) (#:fee #:cl-consensus.fees)
                     (#:d #:cl-consensus.discovery) (#:am #:cl-consensus.addrman)
                     (#:onion #:cl-consensus.onion)
-                    (#:ht #:hunchentoot)
+                    (#:http #:cl-transport.http-server) (#:sock #:cl-transport.sockets)
                     (#:json #:json-simple) (#:bt #:bordeaux-threads))
-  (:export #:start #:stop #:reload! #:*rpc-port* #:*control-port* #:rpc-call
+  (:export #:start #:stop #:reload! #:*rpc-port* #:*rpc-host* #:start-rpc-server #:*control-port* #:rpc-call
            #:serve-node #:*utxo* #:*mempool* #:*onion-service-hook* #:live-peers))
 
 (in-package #:cl-consensus.node)
 
 (defparameter *rpc-port* 8432)          ; our JSON-RPC (avoid Core's 8332)
 (defparameter *control-port* 4008)
-(defvar *acceptor* nil)
+(defvar *acceptor* nil "The running JSON-RPC HTTP server (cl-transport/http-server), or NIL.")
+(defparameter *rpc-host* "0.0.0.0"
+  "The address the JSON-RPC server binds.  Every interface, as it always has; a test or a
+   single-host deployment passes \"127.0.0.1\".")
 (defvar *control-thread* nil)
 (defvar *utxo* nil "Attached UTXO set, if validation state is loaded.")
 (defvar *mempool* (mp:make-mempool))
@@ -501,9 +504,10 @@
     (multiple-value-bind (result err) (rpc-call method params)
       (obj "result" (if err 'null result) "error" (or err 'null) "id" (or id 'null)))))
 
-(defun rpc-handler ()
-  (setf (ht:content-type*) "application/json")
-  (let* ((raw (ht:raw-post-data :force-text t))
+(defun rpc-handler (request)
+  "The JSON-RPC endpoint: any method on /, the body a request object or a batch."
+  (setf (http:reply-content-type request) "application/json")
+  (let* ((raw (http:request-body-string request))
          (parsed (handler-case (json:parse raw) (error () nil))))
     (json:stringify
      (cond
@@ -960,11 +964,7 @@
               (format t "~&[node] mempool restored: ~d tx~%" n) (force-output))
           (serious-condition (e) (format t "~&[node] mempool restore skipped: ~a~%" e) (force-output))))
       (register-methods)
-      (setf *acceptor* (make-instance 'ht:easy-acceptor :port rpc-port :address "0.0.0.0"))
-      (setf (ht:acceptor-message-log-destination *acceptor*) nil
-            (ht:acceptor-access-log-destination *acceptor*) nil)
-      (ht:define-easy-handler (rpc :uri "/") () (rpc-handler))
-      (ht:start *acceptor*)
+      (start-rpc-server rpc-port)
       (unless *control-thread*
         (setf *control-thread* (bt:make-thread #'control-loop :name "btc-node control")))
       (s:start-listener :port listen-port :max-peers max-peers)
@@ -1038,21 +1038,31 @@
   "Bare-TCP control socket (repo convention): read forms, eval in this package,
    write the printed result.  `echo '(reload!)' | nc 127.0.0.1 4008`."
   (handler-case
-      (let ((sock (usocket:socket-listen "127.0.0.1" *control-port* :reuse-address t)))
+      (let ((listener (sock:tcp-listen :host "127.0.0.1" :port *control-port*)))
         (loop
           (handler-case
-              (let* ((conn (usocket:socket-accept sock)) (s (usocket:socket-stream conn)))
+              (let* ((conn (or (sock:tcp-accept listener) (error "no connection yet")))
+                     (s (sock:tcp-socket-stream conn :element-type 'character)))
                 (unwind-protect
                      (let ((*package* (find-package '#:cl-consensus.node)))
                        (loop for form = (read s nil :eof) until (eq form :eof) do
                          (let ((rr (handler-case (format nil "~s" (eval form))
                                      (serious-condition (e) (format nil "ERR: ~a" e)))))
                            (write-string rr s) (terpri s) (force-output s))))
-                  (ignore-errors (usocket:socket-close conn))))
+                  (sock:tcp-close conn)))
             (serious-condition () nil))))
     (serious-condition () nil)))
 
-(defun start (&key (rpc-port *rpc-port*) (load-chain t) (utxo nil) (follow nil))
+(defun start-rpc-server (port &optional (host *rpc-host*))
+  "Serve JSON-RPC on HOST:PORT (PORT 0: an ephemeral port, *RPC-PORT* says which); the
+   server goes in *ACCEPTOR*.  Logging off, as the hunchentoot acceptor had it."
+  (when *acceptor* (http:stop-server *acceptor*))
+  (setf *acceptor* (http:start-server :host host :port port :name "cl-consensus rpc" :log nil
+                                      :routes (list (list :any "/" #'rpc-handler))))
+  (setf *rpc-port* (http:server-port *acceptor*))
+  *acceptor*)
+
+(defun start (&key (rpc-port *rpc-port*) (rpc-host *rpc-host*) (load-chain t) (utxo nil) (follow nil))
   "Start the node: load headers, register RPC methods, start the JSON-RPC HTTP
    server and the control socket.  UTXO optionally attaches a chainstate;
    FOLLOW connects a peer and tracks the chain tip live."
@@ -1062,17 +1072,13 @@
   (register-methods)
   (when follow
     (bt:make-thread (lambda () (ignore-errors (start-follow))) :name "btc-node follow"))
-  (setf *acceptor* (make-instance 'ht:easy-acceptor :port rpc-port :address "0.0.0.0"))
-  (setf (ht:acceptor-message-log-destination *acceptor*) nil
-        (ht:acceptor-access-log-destination *acceptor*) nil)
-  (ht:define-easy-handler (rpc :uri "/") () (rpc-handler))
-  (ht:start *acceptor*)
+  (start-rpc-server rpc-port rpc-host)
   (unless *control-thread*
     (setf *control-thread* (bt:make-thread #'control-loop :name "btc-node control")))
-  (format t "~&[bitcoind] RPC on :~d  control on :~d  tip ~d~%"
-          rpc-port *control-port* (c:tip-height))
+  (format t "~&[bitcoind] RPC on ~a:~d  control on :~d  tip ~d~%"
+          rpc-host *rpc-port* *control-port* (c:tip-height))
   t)
 
 (defun stop ()
-  (when *acceptor* (ht:stop *acceptor*) (setf *acceptor* nil))
+  (when *acceptor* (http:stop-server *acceptor*) (setf *acceptor* nil))
   t)
