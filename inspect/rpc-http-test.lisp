@@ -5,9 +5,11 @@
 ;;;;
 ;;;; 127.0.0.1 and ephemeral ports only; STOP is checked to leave nothing listening.
 (require :asdf)
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
+;; (modus's ASDF has no INITIALIZE-SOURCE-REGISTRY: there the caller sets up the registry)
+(let ((init (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF")))
+  (when (and init (fboundp init))
+    (funcall init (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
+                    `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))))
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
 
 (defpackage :rpc-http-test
