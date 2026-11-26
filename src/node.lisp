@@ -22,6 +22,7 @@
                     (#:d #:cl-consensus.discovery) (#:am #:cl-consensus.addrman)
                     (#:onion #:cl-consensus.onion)
                     (#:http #:cl-transport.http-server) (#:sock #:cl-transport.sockets)
+                    (#:nl #:cl-consensus.netloop)
                     (#:json #:json-simple) (#:bt #:bordeaux-threads))
   (:export #:start #:stop #:reload! #:*rpc-port* #:*rpc-host* #:start-rpc-server #:*control-port* #:rpc-call
            #:serve-node #:*utxo* #:*mempool* #:*onion-service-hook* #:live-peers))
@@ -504,17 +505,40 @@
     (multiple-value-bind (result err) (rpc-call method params)
       (obj "result" (if err 'null result) "error" (or err 'null) "id" (or id 'null)))))
 
-(defun rpc-handler (request)
-  "The JSON-RPC endpoint: any method on /, the body a request object or a batch."
-  (setf (http:reply-content-type request) "application/json")
-  (let* ((raw (http:request-body-string request))
-         (parsed (handler-case (json:parse raw) (error () nil))))
+(defun rpc-respond (raw)
+  "The JSON-RPC reply (a string) to request body RAW (a string): a request object or a
+   batch."
+  (let ((parsed (handler-case (json:parse raw) (error () nil))))
     (json:stringify
      (cond
        ((null parsed) (obj "result" 'null
                            "error" (obj "code" -32700 "message" "Parse error") "id" 'null))
        ((vectorp parsed) (map 'vector #'handle-one parsed))   ; batch
        (t (handle-one parsed))))))
+
+(defvar *rpc-via-owner* nil
+  "When true, the JSON-RPC server's connection threads hand each request to the thread
+   that owns the node (NETLOOP:OWNER-CALL) instead of answering it themselves.  SERVE-NODE
+   sets it: there the methods read and write the chain, the UTXO set and the mempool,
+   which belong to the follow loop's thread (and on modus a connection thread may not
+   store into them at all).")
+
+(defvar *control-via-owner* nil
+  "When true, the control socket's thread hands each form to the thread that owns the node
+   (NETLOOP:OWNER-CALL) and writes back what it printed.  SERVE-NODE sets it, as it sets
+   *RPC-VIA-OWNER*.")
+
+(defun rpc-handler (request)
+  "The JSON-RPC endpoint: any method on /, the body a request object or a batch.  Runs on
+   an HTTP connection thread; see *RPC-VIA-OWNER*."
+  (setf (http:reply-content-type request) "application/json")
+  (let ((raw (http:request-body-string request)))
+    (if *rpc-via-owner*
+        (handler-case (nl:owner-call 'rpc-respond (list raw))
+          (nl:owner-call-error (e)
+            (format nil "{\"result\":null,\"error\":{\"code\":-32603,\"message\":~s},\"id\":null}"
+                    (princ-to-string e))))
+        (rpc-respond raw))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Live chain-follow — keep a peer, extend the header chain as blocks arrive
@@ -675,7 +699,7 @@
             (p:enable-discovery bootstrap
               (lambda (hp) (am:addrman-add am:*addrman* (car hp) (cdr hp)))
               onion-sink)
-            (sleep 3)))
+            (p:pause-for 3)))
         (ignore-errors (d:seed-from-dns am:*addrman*))
         (loop
           (handler-case
@@ -712,7 +736,7 @@
           ;; persist the onion directory each tick
           (when *tor-dir-path*
             (ignore-errors (onion:save-tor-directory *tor-dir-path*)))
-          (sleep poll)))
+          (p:pause-for poll)))
     (serious-condition () nil)))
 
 ;;; ----------------------------------------------------------------------------
@@ -917,7 +941,7 @@
       ;; persist the mempool each tick so a crash/respawn keeps the unconfirmed set
       (when *mempool-path*
         (handler-case (mp:save-mempool *mempool* *mempool-path*) (serious-condition () nil)))
-      (sleep poll))))
+      (p:pause-for poll))))
 
 (defun serve-node (&key (store (namestring (merge-pathnames ".cl-consensus/live.pt"
                                                             (user-homedir-pathname))))
@@ -926,7 +950,7 @@
                         (peer-host "127.0.0.1") (conns 2) (cache-gb 24)
                         (onion-service nil)
                         (listen-port (w:net-port w:*network*)) (rpc-port *rpc-port*)
-                        (max-peers 64) (poll 30) (discover 8)
+                        (max-peers 64) (poll 30) (discover 8) (control t)
                         (archive nil) (archive-peers 16) (prune nil)
                         (mempool-path (namestring (merge-pathnames ".cl-consensus/mempool.dat"
                                                                    (user-homedir-pathname)))))
@@ -944,6 +968,7 @@
           archive nil))
   (ensure-directories-exist store)              ; create the data dir for a fresh node
   (c:init-chain) (c:load-headers)
+  (nl:start-net)                                ; this thread owns the peers (see netloop.lisp)
   (let* ((peers (loop repeat conns collect (p:connect-peer peer-host :start-height (c:tip-height))))
          (undo (r:open-pt-undo-store (concatenate 'string store ".undo"))))
     (handler-case (c:sync-headers (first peers) :max-batches 50) (serious-condition () nil))
@@ -964,8 +989,11 @@
               (format t "~&[node] mempool restored: ~d tx~%" n) (force-output))
           (serious-condition (e) (format t "~&[node] mempool restore skipped: ~a~%" e) (force-output))))
       (register-methods)
+      ;; This thread owns the node -- chain, UTXO set, mempool, peers -- and the RPC and
+      ;; control threads hand their work to it (they run it as it pumps the net layer).
+      (setf *rpc-via-owner* t *control-via-owner* t)
       (start-rpc-server rpc-port)
-      (unless *control-thread*
+      (when (and control (not *control-thread*))
         (setf *control-thread* (bt:make-thread #'control-loop :name "btc-node control")))
       (s:start-listener :port listen-port :max-peers max-peers)
       ;; optionally run our OWN v3 onion service (inbound over Tor).  Needs the provider
@@ -1034,9 +1062,16 @@
     (register-methods)
     (list :reloaded (nreverse reloaded))))
 
+(defun control-eval (text)
+  "The printed value of the form TEXT (read in this package), or ERR: and the condition."
+  (let ((*package* (find-package '#:cl-consensus.node)))
+    (handler-case (format nil "~s" (eval (read-from-string text)))
+      (serious-condition (e) (format nil "ERR: ~a" e)))))
+
 (defun control-loop ()
   "Bare-TCP control socket (repo convention): read forms, eval in this package,
-   write the printed result.  `echo '(reload!)' | nc 127.0.0.1 4008`."
+   write the printed result.  `echo '(reload!)' | nc 127.0.0.1 4008`.  See
+   *CONTROL-VIA-OWNER*."
   (handler-case
       (let ((listener (sock:tcp-listen :host "127.0.0.1" :port *control-port*)))
         (loop
@@ -1046,8 +1081,14 @@
                 (unwind-protect
                      (let ((*package* (find-package '#:cl-consensus.node)))
                        (loop for form = (read s nil :eof) until (eq form :eof) do
-                         (let ((rr (handler-case (format nil "~s" (eval form))
-                                     (serious-condition (e) (format nil "ERR: ~a" e)))))
+                         (let ((rr (if *control-via-owner*
+                                       (handler-case
+                                           (nl:owner-call 'control-eval
+                                                          (list (let ((*print-readably* nil))
+                                                                  (prin1-to-string form))))
+                                         (nl:owner-call-error (e) (format nil "ERR: ~a" e)))
+                                       (handler-case (format nil "~s" (eval form))
+                                         (serious-condition (e) (format nil "ERR: ~a" e))))))
                            (write-string rr s) (terpri s) (force-output s))))
                   (sock:tcp-close conn)))
             (serious-condition () nil))))
@@ -1055,7 +1096,9 @@
 
 (defun start-rpc-server (port &optional (host *rpc-host*))
   "Serve JSON-RPC on HOST:PORT (PORT 0: an ephemeral port, *RPC-PORT* says which); the
-   server goes in *ACCEPTOR*.  Logging off, as the hunchentoot acceptor had it."
+   server goes in *ACCEPTOR*.  Logging off, as the hunchentoot acceptor had it.  Each
+   request is answered on its connection's thread, or by the node's owner thread when
+   *RPC-VIA-OWNER* (SERVE-NODE)."
   (when *acceptor* (http:stop-server *acceptor*))
   (setf *acceptor* (http:start-server :host host :port port :name "cl-consensus rpc" :log nil
                                       :routes (list (list :any "/" #'rpc-handler))))
@@ -1070,8 +1113,10 @@
   (when load-chain (unless (c:tip) (c:load-headers)))
   (when utxo (setf *utxo* utxo))
   (register-methods)
+  ;; the follow thread owns its peer: it pumps the net layer for as long as it lives
   (when follow
-    (bt:make-thread (lambda () (ignore-errors (start-follow))) :name "btc-node follow"))
+    (bt:make-thread (lambda () (ignore-errors (start-follow) (loop (p:pause-for 60))))
+                    :name "btc-node follow"))
   (start-rpc-server rpc-port rpc-host)
   (unless *control-thread*
     (setf *control-thread* (bt:make-thread #'control-loop :name "btc-node control")))

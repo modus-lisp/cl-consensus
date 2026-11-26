@@ -15,13 +15,13 @@
                     (#:w #:cl-consensus.wire) (#:blk #:cl-consensus.block)
                     (#:bs #:cl-consensus.blockstore) (#:mp #:cl-consensus.mempool)
                     (#:tx #:cl-consensus.tx) (#:u #:cl-consensus.utxo)
-                    (#:bt #:bordeaux-threads) (#:sock #:cl-transport.sockets))
+                    (#:bt #:bordeaux-threads) (#:nl #:cl-consensus.netloop))
   (:export #:parse-getheaders #:build-headers-message #:serve-getheaders
            #:parse-getdata #:serve-getdata #:*block-store*
            #:build-inv-message #:announce-block #:*max-relay-advance*
            #:announce-tx #:handle-inbound-tx #:*mempool* #:*utxo* #:*orphans*
            #:*tx-relay-enabled* #:*relay-lock* #:add-orphan #:orphans-spending
-           #:install-serving-handlers #:register-inbound-peer #:start-listener #:serve-daemon
+           #:install-serving-handlers #:register-inbound-peer #:start-listener #:stop-listener #:serve-daemon
            #:*inbound-peers*))
 (in-package #:cl-consensus.serve)
 
@@ -234,7 +234,7 @@
 
 (defvar *inbound-peers* '() "Live accepted inbound peers (capped).")
 (defvar *inbound-lock* (bt:make-lock "serve-inbound"))
-(defvar *listener-thread* nil)
+(defvar *listener-thread* nil "The net layer's id for the inbound listener, or NIL.")
 
 (defun %reap-inbound ()
   (bt:with-lock-held (*inbound-lock*)
@@ -253,42 +253,34 @@
           (t (push pr *inbound-peers*) t))))
 
 (defun start-listener (&key (port (w:net-port w:*network*)) (host "0.0.0.0") (max-peers 64))
-  "Accept inbound P2P connections in a background thread: handshake each (advertising
-   NODE_NETWORK|WITNESS), install serving handlers, track it (up to MAX-PEERS).  Each
-   connection is handshaked + served in its own thread, and per-connection errors are
-   isolated so one bad peer can't take down the listener.  Returns the listener thread."
-  (setf *listener-thread*
-    (bt:make-thread
-     (lambda ()
-       (handler-case
-           (let ((listener (sock:tcp-listen :host host :port port :backlog 64)))
-             (format t "~&[serve] listening for inbound peers on ~a:~d~%" host port) (force-output)
-             (loop
-               (handler-case
-                   (let ((conn (sock:tcp-accept listener)))   ; NIL: an hour with no peer
-                     (cond
-                       ((null conn))
-                       ((>= (%reap-inbound) max-peers)
-                        (sock:tcp-close conn :abort t))      ; at cap: drop
-                       (t
-                        (bt:make-thread
-                         (lambda ()
-                           (handler-case
-                               (let ((pr (p:accept-peer conn)))
-                                 (install-serving-handlers pr)
-                                 (bt:with-lock-held (*inbound-lock*) (push pr *inbound-peers*))
-                                 (format t "~&[serve] inbound peer up: ~a ~a (height ~a)~%"
-                                         (p:peer-addr pr) (p:peer-subver pr) (p:peer-height pr))
-                                 (force-output))
-                             (serious-condition (e)
-                               (format t "~&[serve] inbound handshake failed: ~a~%" e) (force-output)
-                               (sock:tcp-close conn :abort t))))
-                         :name "btc-accept"))))
-                 (serious-condition (e)
-                   (format t "~&[serve] accept error: ~a~%" e) (force-output)))))
-         (serious-condition (e)
-           (format t "~&[serve] listener died: ~a~%" e) (force-output))))
-     :name "btc-listener")))
+  "Accept inbound P2P connections: handshake each (advertising NODE_NETWORK|WITNESS),
+   install serving handlers, track it (up to MAX-PEERS).  The net layer accepts (see
+   netloop.lisp); each inbound peer handshakes and is served on the thread that pumps it,
+   as its messages arrive, so one bad peer cannot hold up another.  Returns the port
+   bound (PORT 0: an ephemeral one)."
+  (multiple-value-bind (bound id)
+      (nl:net-listen
+       host port
+       (lambda (conn)
+         (if (>= (%reap-inbound) max-peers)
+             (nl:net-close conn)                                   ; at cap: drop
+             (p:accept-netconn
+              conn
+              (lambda (pr)
+                (cond ((register-inbound-peer pr :max-peers max-peers)
+                       (format t "~&[serve] inbound peer up: ~a ~a (height ~a)~%"
+                               (p:peer-addr pr) (p:peer-subver pr) (p:peer-height pr))
+                       (force-output))
+                      (t (p:disconnect pr))))))))
+    (format t "~&[serve] listening for inbound peers on ~a:~d~%" host bound) (force-output)
+    (setf *listener-thread* id)
+    bound))
+
+(defun stop-listener ()
+  "Stop accepting inbound peers (those already up stay up)."
+  (when *listener-thread*
+    (nl:net-unlisten *listener-thread*)
+    (setf *listener-thread* nil)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; The serving daemon
@@ -432,4 +424,4 @@
                   (c:tip-height) (%reap-inbound)
                   (if *block-store* (bs:block-store-count *block-store*) 0))
           (force-output))
-        (sleep 5)))))
+        (p:pause-for 5)))))

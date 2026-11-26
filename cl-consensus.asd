@@ -7,7 +7,7 @@
   :version "0.1.0"
   :license "MIT"
   :depends-on ("natrium" "secp256k1-fast" "pagetree" "bordeaux-threads" "json-simple" "cl-transport"
-               "cl-transport/sockets" "cl-transport/http-server")
+               "cl-transport/sockets" "cl-transport/http-server" "cl-transport/chan")
   :serial t
   :components
   ((:module "src"
@@ -22,6 +22,7 @@
      (:file "bip32")       ; HD key derivation (master/CKD, xprv/xpub)
      (:file "tx")          ; transactions (legacy + segwit), txid/wtxid
      (:file "onion")       ; Tor v3 onion addresses + persistent tor peer directory
+     (:file "netloop")     ; the net thread + two channels; PAUSE-FOR / WAIT-UNTIL everywhere
      (:file "peer")        ; P2P: handshake, message loop
      (:file "addrman")     ; address pool (dedup) for peer discovery
      (:file "discovery")   ; DNS seeds + getaddr-driven peer pool

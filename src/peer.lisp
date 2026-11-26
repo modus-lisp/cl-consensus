@@ -3,10 +3,20 @@
 ;;;; Phase 1 — a single P2P peer connection: TCP, the version/verack handshake,
 ;;;; ping/pong keepalive, and a message read loop that dispatches to handlers.
 ;;;;
-;;;; A PEER owns one socket and one reader thread.  Higher layers register
-;;;; handlers on message commands ("headers", "block", "inv", ...) and send
-;;;; requests via SEND.  The handshake is synchronous; everything after is the
-;;;; async read loop.
+;;;; Higher layers register handlers on message commands ("headers", "block", "inv",
+;;;; ...) and send requests via SEND.
+;;;;
+;;;; A DIRECT peer (plain TCP, inbound or outbound) is a connection of the net layer
+;;;; (netloop.lisp), on SBCL and on modus alike: it has no thread of its own.  Its input
+;;;; is delivered, and its handlers run, on the thread that pumps the net layer -- every
+;;;; wait for a peer is a PAUSE-FOR, WAIT-UNTIL or AWAIT-SEMAPHORE, which pump.  The
+;;;; outbound handshake reads (pumping) until it is done; the inbound one runs as its
+;;;; messages arrive (ACCEPT-NETCONN), so a node that dials itself on one thread cannot
+;;;; deadlock.
+;;;;
+;;;; A peer over another transport (:tor, :socks5: a Lisp stream from cl-transport's
+;;;; DIAL, or an onion service's rendezvous stream) keeps a reader thread, as before: its
+;;;; stream belongs to the thread that made it.
 
 
 (defpackage #:cl-consensus.peer
@@ -14,10 +24,11 @@
   (:nicknames #:btc-peer)
   (:local-nicknames (#:w #:cl-consensus.wire) (#:bt #:bordeaux-threads) (#:tr #:cl-transport)
                     (#:sock #:cl-transport.sockets)
-                    (#:onion #:cl-consensus.onion))
+                    (#:onion #:cl-consensus.onion) (#:nl #:cl-consensus.netloop))
   (:export
    #:peer #:peer-addr #:peer-version #:peer-subver #:peer-height
    #:peer-services #:peer-alive-p #:peer-connected-at #:peer-prefers-headers #:peer-wants-addrv2
+   #:pause-for #:wait-until #:await-semaphore #:accept-netconn
    #:connect-peer #:start-read-loop #:run-read-loop #:accept-peer #:accept-peer-stream #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
    #:send-getaddr #:parse-addr-payload #:parse-addrv2-payload #:enable-discovery
    #:build-addrv2-message #:onion-addrv2-entry #:announce-address
@@ -69,6 +80,7 @@
 
 (defun read-fully (stream n)
   "Read exactly N bytes or signal end-of-file."
+  (when (nl:netconn-p stream) (return-from read-fully (nl:conn-read stream n)))
   (let ((buf (make-array n :element-type '(unsigned-byte 8)))
         (got 0))
     (loop while (< got n) do
@@ -106,9 +118,11 @@
 (defun send (p command payload)
   "Frame and send a message.  PAYLOAD is a byte vector (often a writer's bytes)."
   (let ((bytes (w:encode-message command payload)))
-    (bt:with-lock-held ((peer-lock p))
-      (write-sequence bytes (peer-stream p))
-      (force-output (peer-stream p)))
+    (if (nl:netconn-p (peer-stream p))
+        (nl:conn-write (peer-stream p) bytes)   ; one command to the net thread: no lock needed
+        (bt:with-lock-held ((peer-lock p))
+          (write-sequence bytes (peer-stream p))
+          (force-output (peer-stream p))))
     (peer-log p "-> ~a (~d bytes)" command (length payload))
     p))
 
@@ -185,6 +199,51 @@
     ;; by default (a pure leech ignores them; the serving daemon installs handlers).
     (t nil)))
 
+(defun pause-for (seconds)
+  "Wait SECONDS.  Use this, not SLEEP, while waiting for a peer: it is what delivers the
+   peer's messages (and runs their handlers) meanwhile.  See netloop.lisp."
+  (nl:pause-for seconds))
+
+(defun wait-until (predicate &key (timeout 5) (step 0.05))
+  "Call PREDICATE until it is true or TIMEOUT seconds pass (pausing STEP between tries,
+   see PAUSE-FOR); its last value."
+  (nl:wait-until predicate :timeout timeout :step step))
+
+(defun await-semaphore (semaphore &key timeout)
+  "BT:WAIT-ON-SEMAPHORE for a semaphore a PEER HANDLER signals.  The handler runs while
+   some thread pumps the net layer -- possibly only this one -- so a plain wait could
+   block the very reply it is waiting for: this polls the semaphore and pumps in between.
+   T if it was signalled."
+  ;; A millisecond, not 0: SBCL (2.2.9) rejects a zero timeout, and modus has no
+  ;; SB-THREAD:TRY-SEMAPHORE.
+  (and (nl:wait-until (lambda () (bt:wait-on-semaphore semaphore :timeout 0.001))
+                      :timeout (or timeout most-positive-fixnum) :step 0.01)
+       t))
+
+;;; A net-layer peer has no read loop: its connection's ON-DATA runs, on the pumping
+;;; thread, whenever input arrives, and dispatches every complete message buffered by then.
+(defun %frame-ready-p (c)
+  (and (>= (nl:conn-available c) 24)
+       (>= (nl:conn-available c) (+ 24 (nl:conn-peek-u32 c 16)))))
+
+(defun %drain (p)
+  "Dispatch every complete message buffered on P's connection, as READ-LOOP would."
+  (let ((c (peer-stream p)))
+    (handler-case
+        (loop while (and (peer-alive p) (%frame-ready-p c)) do
+          (multiple-value-bind (command payload) (read-message p)
+            (peer-log p "<- ~a (~d bytes)" command (length payload))
+            (unless (handle-builtin p command payload)
+              (dispatch p command payload))))
+      (serious-condition (e)
+        (when (peer-alive p)
+          (format t "~&[peer ~a] read loop ended: ~a~%" (peer-addr p) e) (force-output))
+        (setf (peer-alive p) nil)
+        (nl:net-close c)))
+    (when (and (nl:netconn-eof c) (not (%frame-ready-p c)))
+      (setf (peer-alive p) nil)
+      (nl:net-close c))))
+
 (defun read-loop (p)
   (handler-case
       (loop while (peer-alive p) do
@@ -212,10 +271,16 @@
 ;;; ----------------------------------------------------------------------------
 
 (defun start-read-loop (p)
-  "Clear the connect-time input timeout and spawn P's async read loop; return P.
-   Call this from a LONG-LIVED thread: in SBCL a read loop spawned inside an
-   ephemeral worker thread dies when that worker exits, so a parallel dialer must
-   dial with :DEFER-LOOP and hand the peers here from its (long-lived) collector."
+  "Start delivering P's messages to its handlers; return P.  A net-layer peer: from now
+   on, as they arrive (while some thread pumps).  A stream peer: clear the connect-time
+   input timeout and spawn its read thread -- call this from a LONG-LIVED thread then: in
+   SBCL a read loop spawned inside an ephemeral worker thread dies when that worker exits,
+   so a parallel dialer must dial with :DEFER-LOOP and hand the peers here from its
+   (long-lived) collector."
+  (when (nl:netconn-p (peer-stream p))
+    (setf (nl:netconn-on-data (peer-stream p)) (lambda (c) (declare (ignore c)) (%drain p)))
+    (nl:conn-kick (peer-stream p))        ; anything that arrived with the handshake
+    (return-from start-read-loop p))
   ;; the dialled stream may carry an INPUT timeout (from the connect :timeout); clear it
   ;; so the steady-state read loop blocks indefinitely for the next message instead of
   ;; dying on an idle gap (e.g. while IBD is backpressured).
@@ -229,7 +294,12 @@
   "Clear the input timeout and run P's read loop IN THE CURRENT THREAD (blocks until
    the peer closes).  Parallel dialers use this so the dialing thread BECOMES the
    peer's long-lived owner: a socket opened in a thread that then exits is torn down
-   with it, so the connecting thread must live as long as the connection."
+   with it, so the connecting thread must live as long as the connection.  A net-layer
+   peer: deliver its messages and pump until it is gone."
+  (when (nl:netconn-p (peer-stream p))
+    (start-read-loop p)
+    (loop while (peer-alive p) do (pause-for 0.25))
+    (return-from run-read-loop nil))
   #+sbcl (ignore-errors (setf (sb-impl::fd-stream-timeout (peer-stream p)) nil))
   (setf (peer-thread p) (bt:current-thread))
   (read-loop p))
@@ -275,7 +345,10 @@
         ((and (not (eq transport :direct)) (%private-host-p host))
          (setf transport :direct)))       ; LAN/loopback peers can't route through Tor
   (multiple-value-bind (stream closer)
-      (tr:dial host port :transport transport :timeout timeout)
+      (if (eq transport :direct)
+          (let ((c (nl:net-connect host port :timeout timeout)))
+            (values c (lambda () (nl:net-close c))))
+          (tr:dial host port :transport transport :timeout timeout))
     (let ((p (make-peer :host host :port port :stream stream :closer closer
                         :verbose verbose
                         :connected-at (get-universal-time)))
@@ -287,7 +360,8 @@
              ;; stream), so bound the whole handshake here — otherwise a peer that
              ;; opens the stream but never sends `version` parks this call forever,
              ;; which on a :tor failover dial could wedge the UTXO-writer follow loop.
-             (sb-ext:with-timeout timeout
+             ;; A net-layer read is bounded by *CONN-DEADLINE* instead of a timer.
+             (flet ((handshake ()
                (send p "version" (build-version-payload :start-height start-height))
                (let ((got-version nil) (got-verack nil))
                  (loop until (and got-version got-verack) do
@@ -307,7 +381,12 @@
                        ((string= command "verack") (setf got-verack t))
                        ((string= command "wtxidrelay") nil)
                        ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
-                       (t nil))))))
+                       (t nil)))))))
+               (if (nl:netconn-p stream)
+                   (let ((nl:*conn-deadline* (+ (get-internal-real-time)
+                                                (* timeout internal-time-units-per-second))))
+                     (handshake))
+                   (sb-ext:with-timeout timeout (handshake))))
              (setf ok t))
         ;; on handshake failure/timeout, tear the connection down (don't leak a Tor
         ;; circuit or socket); the condition then propagates to the caller.
@@ -356,6 +435,52 @@
           ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
           (t nil)))))                  ; ignore wtxidrelay/etc. during handshake
   p)
+
+(defun accept-netconn (conn on-ready &key (services *advertised-services*)
+                                          (start-height 0) (verbose nil))
+  "ACCEPT-PEER for an inbound net-layer connection CONN (see NETLOOP:NET-LISTEN), driven
+   by input rather than by a blocking read: the thread that pumps may itself be the peer
+   on the far end (a loopback dial in progress), so it must not wait here.  The INBOUND
+   handshake runs as messages arrive; once both version and verack are in, ON-READY is
+   called with the live peer and the connection switches to ordinary dispatch.  Returns
+   the peer (not yet live)."
+  (let* ((p (make-peer :host (nl:netconn-host conn) :port (nl:netconn-port conn)
+                       :stream conn :closer (lambda () (nl:net-close conn))
+                       :verbose verbose :connected-at (get-universal-time)))
+         (got-version nil) (got-verack nil))
+    (setf (nl:netconn-on-data conn)
+          (lambda (c)
+            (handler-case
+                (progn
+                  (loop while (and (not (and got-version got-verack)) (%frame-ready-p c)) do
+                    (multiple-value-bind (command payload) (read-message p)
+                      (peer-log p "<- ~a (~d bytes)" command (length payload))
+                      (cond
+                        ((string= command "version")
+                         (multiple-value-bind (v s sv h) (parse-version-payload payload)
+                           (setf (peer-version p) v (peer-services p) s
+                                 (peer-subver p) sv (peer-height p) h))
+                         (setf got-version t)
+                         (send p "version" (build-version-payload :services services
+                                                                  :start-height start-height))
+                         (send p "sendaddrv2" #())
+                         (send p "verack" #()))
+                        ((string= command "verack") (setf got-verack t))
+                        ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
+                        (t nil))))
+                  (cond ((and got-version got-verack)
+                         (setf (nl:netconn-on-data c) (lambda (c) (declare (ignore c)) (%drain p)))
+                         (funcall on-ready p)
+                         (%drain p))
+                        ((nl:netconn-eof c)
+                         (setf (peer-alive p) nil)
+                         (nl:net-close c))))
+              (serious-condition (e)
+                (format t "~&[peer ~a] inbound handshake failed: ~a~%" (peer-addr p) e)
+                (force-output)
+                (setf (peer-alive p) nil)
+                (nl:net-close c)))))
+    p))
 
 (defun %start-inbound-loop (p)
   (setf (peer-thread p)

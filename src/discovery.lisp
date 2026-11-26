@@ -154,7 +154,7 @@
    then parallel-dials up to N live peers."
   (when bootstrap
     (p:enable-discovery bootstrap (lambda (hp) (am:addrman-add am (car hp) (cdr hp))))
-    (sleep 3))                            ; let the addr/addrv2 reply arrive
+    (p:pause-for 3))                      ; let the addr/addrv2 reply arrive
   (seed-from-dns am)
   (connect-n-parallel n :am am :start-height start-height :min-height min-height))
 
@@ -164,6 +164,6 @@
    first, so a local node can supply the network without DNS."
   (when bootstrap
     (p:enable-discovery bootstrap (lambda (hp) (am:addrman-add am (car hp) (cdr hp))))
-    (sleep 3))                            ; let the addr/addrv2 reply arrive
+    (p:pause-for 3))                      ; let the addr/addrv2 reply arrive
   (when (zerop (am:addrman-size am)) (seed-from-dns am))
   (connect-n n :am am :start-height start-height))
