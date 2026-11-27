@@ -29,7 +29,7 @@
 (defpackage :netloop-test
   (:use :cl)
   (:local-nicknames (:nl :cl-consensus.netloop) (:node :cl-consensus.node)
-                    (:sock :cl-transport.sockets) (:chan :cl-transport.chan))
+                    (:sock :cl-transport.sockets) (:bob :bobbin))
   (:export #:run))
 (in-package :netloop-test)
 
@@ -60,7 +60,7 @@
 
 (defun caller-main (out)
   "A foreign thread: three owner-calls, results to OUT."
-  (chan:chan-send out
+  (bob:channel-send out
                   (list (handler-case (nl:owner-call 'this-thread-name '()) (error (e) (list :err (princ-to-string e))))
                         (handler-case (nl:owner-call 'owner-store '("from-a-thread")) (error (e) (list :err (princ-to-string e))))
                         (handler-case (nl:owner-call 'owner-fail '()) (nl:owner-call-error (e) (list :owner-call-error (princ-to-string e)))))))
@@ -105,7 +105,7 @@
 (defun client-main (rpc-port control-port out)
   "A client thread: JSON-RPC calls and control forms; everything it learned, to OUT."
   (flet ((safely (thunk) (handler-case (funcall thunk) (error (e) (format nil "ERR ~a" e)))))
-    (chan:chan-send
+    (bob:channel-send
      out
      (list (safely (lambda () (http-post rpc-port "{\"id\":1,\"method\":\"testwhere\",\"params\":[]}")))
            (safely (lambda () (http-post rpc-port "{\"id\":2,\"method\":\"teststore\",\"params\":[\"via-rpc\"]}")))
@@ -118,7 +118,7 @@
 (defun await-chan (ch seconds)
   "Pump (as the owner must) until CH has a value or SECONDS pass; the value or :TIMEOUT."
   (let ((v :timeout))
-    (nl:wait-until (lambda () (multiple-value-bind (x ok) (chan:chan-try-receive ch)
+    (nl:wait-until (lambda () (multiple-value-bind (x ok) (bob:channel-try-receive ch)
                                 (when ok (setf v x) t)))
                    :timeout seconds :step 0.02)
     v))
@@ -128,7 +128,7 @@
 (defun run ()
   (nl:start-net)
   (let ((owner-name (this-thread-name))
-        (results (chan:make-chan :capacity (* 1024 1024) :name "netloop-test results")))
+        (results (bob:make-channel :capacity (* 1024 1024) :name "netloop-test results")))
     (check "the net thread is running" (nl:net-running-p))
     ;; 1. echo, 3 MB, both ends here
     (let* ((server-saw-eof nil)

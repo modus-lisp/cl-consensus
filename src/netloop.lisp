@@ -4,7 +4,7 @@
 ;;;; objects where another thread can reach it.  A thread per peer that shares the chain,
 ;;;; the mempool, the peer lists and every handler's closure variables therefore cannot
 ;;;; work there.  So the work is split the way modus's own isolated SSH server splits it
-;;;; (net/isolated-cl.lisp), and the way cl-transport/chan users split theirs
+;;;; (net/isolated-cl.lisp), and the way bobbin channel users split theirs
 ;;;; (webrtc-data's transport, cl-tor's SOCKS server):
 ;;;;
 ;;;;   - ONE NET THREAD owns every socket (listeners and connections).  It never sees a
@@ -51,7 +51,7 @@
 
 (defpackage #:cl-consensus.netloop
   (:use #:cl)
-  (:local-nicknames (#:sock #:cl-transport.sockets) (#:chan #:cl-transport.chan))
+  (:local-nicknames (#:sock #:cl-transport.sockets) (#:bob #:bobbin))
   (:export #:start-net #:stop-net #:net-running-p
            #:pause-for #:wait-until #:pump
            #:netconn #:netconn-p #:netconn-id #:netconn-host #:netconn-port #:netconn-eof
@@ -77,7 +77,7 @@
 ;;; state in locals: nothing it makes is stored anywhere the owner can reach.
 ;;; ===========================================================================
 
-(defun %emit (out event) (chan:chan-send out event))
+(defun %emit (out event) (bob:channel-send out event))
 
 (defconstant +max-queued+ (* 64 1024 1024)
   "A connection with more output queued than this is not reading: it is dropped (:EOF).")
@@ -218,7 +218,7 @@
                    (and ready t)))))
       (%emit out (list :ready 0))
       (loop
-        (loop (multiple-value-bind (cmd ok) (chan:chan-try-receive in)
+        (loop (multiple-value-bind (cmd ok) (bob:channel-try-receive in)
                 (unless ok (return))
                 (unless (command cmd) (return-from %net-thread-main nil))))
         (let ((busy (poll)))
@@ -226,7 +226,7 @@
           (unless busy
             ;; idle: wait for a command, but not long, so the sockets are looked at (and the
             ;; queued output tried) again
-            (multiple-value-bind (cmd ok) (chan:chan-receive in :timeout 0.002)
+            (multiple-value-bind (cmd ok) (bob:channel-receive in :timeout 0.002)
               (when (and ok (not (command cmd)))
                 (return-from %net-thread-main nil)))))))))
 
@@ -278,18 +278,18 @@
   (%locked
     (unless *net-thread*
       (unless *to-net*                    ; made once: on modus a channel is never reclaimed
-        (let ((free (chan:make-chan :capacity 4096 :name "p2p call slots"))
+        (let ((free (bob:make-channel :capacity 4096 :name "p2p call slots"))
               (replies (make-array +call-slots+)))
           (dotimes (i +call-slots+)
-            (setf (aref replies i) (chan:make-chan :capacity +chan-bytes+ :name "p2p call reply"))
-            (chan:chan-send free i))
-          (setf *to-net* (chan:make-chan :capacity +chan-bytes+ :name "p2p commands")
-                *from-net* (chan:make-chan :capacity +chan-bytes+ :name "p2p events")
+            (setf (aref replies i) (bob:make-channel :capacity +chan-bytes+ :name "p2p call reply"))
+            (bob:channel-send free i))
+          (setf *to-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p commands")
+                *from-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p events")
                 *call-free* free *call-replies* replies)))
-      (chan:chan-drain *to-net*)
+      (bob:channel-drain *to-net*)
       (setf *net-thread* (sb-thread:make-thread #'%net-thread-main :name "cl-consensus net"
                                                                   :arguments (list *to-net* *from-net*)))
-      (multiple-value-bind (ev ok) (chan:chan-receive *from-net* :timeout 30)
+      (multiple-value-bind (ev ok) (bob:channel-receive *from-net* :timeout 30)
         (unless (and ok (eq (first ev) :ready))
           (error "cl-consensus: the net thread did not start")))))
   t)
@@ -299,9 +299,9 @@
    reclaimed on modus), so a later START-NET reuses them."
   (let ((th (%locked (prog1 *net-thread* (setf *net-thread* nil)))))
     (when th
-      (chan:chan-send *to-net* (list :quit 0))
+      (bob:channel-send *to-net* (list :quit 0))
       (ignore-errors (sb-thread:join-thread th :timeout 10 :default nil))
-      (chan:chan-drain *from-net*)
+      (bob:channel-drain *from-net*)
       (%locked
         (maphash (lambda (id c) (declare (ignore id)) (setf (netconn-eof c) t)) *conns*)
         (clrhash *conns*) (clrhash *listeners*) (clrhash *replies*) (setf *pending* '()))))
@@ -311,7 +311,7 @@
   "CMD to the net thread.  If its channel is full, deliver events meanwhile: the net thread
    may itself be waiting for room on the event channel."
   (unless *net-thread* (start-net))
-  (loop until (chan:chan-send *to-net* cmd :timeout 0.05)
+  (loop until (bob:channel-send *to-net* cmd :timeout 0.05)
         do (pump 0)))
 
 (defun %request (cmd &key (timeout 30))
@@ -319,7 +319,7 @@
   (unless *net-thread* (start-net))
   (let ((id (second cmd))
         (deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
-    (chan:chan-send *to-net* cmd)
+    (bob:channel-send *to-net* cmd)
     (loop
       (multiple-value-bind (r found) (%locked (gethash id *replies*))
         (when found (%locked (remhash id *replies*)) (return r)))
@@ -382,7 +382,7 @@
     (declare (ignore op))
     (let ((reply (handler-case (list :ok tag (apply fname args))
                    (serious-condition (e) (list :error tag (princ-to-string e))))))
-      (unless (ignore-errors (chan:chan-send (aref *call-replies* slot) reply :timeout 5))
+      (unless (ignore-errors (bob:channel-send (aref *call-replies* slot) reply :timeout 5))
         (format t "~&[net] could not answer an owner-call of ~a~%" fname) (force-output)))))
 
 (defun %deliver (ev)
@@ -415,11 +415,11 @@
       (let ((any nil) (received nil))
         (flet ((receive ()
                  (setf received t)
-                 (multiple-value-bind (ev ok) (chan:chan-receive *from-net* :timeout timeout)
+                 (multiple-value-bind (ev ok) (bob:channel-receive *from-net* :timeout timeout)
                    (loop while ok do
                      (setf any t)
                      (%deliver ev)
-                     (multiple-value-setq (ev ok) (chan:chan-try-receive *from-net*))))))
+                     (multiple-value-setq (ev ok) (bob:channel-try-receive *from-net*))))))
           (cond ((sb-thread:holding-mutex-p *rx-lock*) (receive))      ; pumping inside a call
                 ((sb-thread:grab-mutex *rx-lock* :waitp nil)
                  (unwind-protect (receive) (sb-thread:release-mutex *rx-lock*)))))
@@ -459,7 +459,7 @@
 (defun net-unlisten (listener-id)
   "Stop listening (the id NET-LISTEN returned as its second value)."
   (%locked (remhash listener-id *listeners*))
-  (when *net-thread* (chan:chan-send *to-net* (list :close listener-id))))
+  (when *net-thread* (bob:channel-send *to-net* (list :close listener-id))))
 
 (defun net-connect (host port &key (timeout 15))
   "A connected NETCONN to HOST:PORT."
@@ -485,7 +485,7 @@
 (defun net-close (c)
   (setf (netconn-eof c) t)
   (%locked (remhash (netconn-id c) *conns*))
-  (when *net-thread* (chan:chan-send *to-net* (list :close (netconn-id c)))))
+  (when *net-thread* (bob:channel-send *to-net* (list :close (netconn-id c)))))
 
 (defun conn-available (c) (%merge c) (- (netconn-end c) (netconn-start c)))
 
@@ -533,16 +533,16 @@
    answer within TIMEOUT seconds, signals OWNER-CALL-ERROR.  For threads that are NOT the
    owner -- an HTTP server's connection threads; never call it from a handler."
   (unless *from-net* (error 'owner-call-error :message "the net layer is not running"))
-  (multiple-value-bind (slot ok) (chan:chan-receive *call-free* :timeout timeout)
+  (multiple-value-bind (slot ok) (bob:channel-receive *call-free* :timeout timeout)
     (unless ok (error 'owner-call-error :message "every owner-call slot is busy"))
     (unwind-protect
          (let ((reply-chan (aref *call-replies* slot))
                (tag (get-internal-real-time))
                (deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
-           (chan:chan-send *from-net* (list :call slot tag fname args))
+           (bob:channel-send *from-net* (list :call slot tag fname args))
            (loop
              (multiple-value-bind (r got)
-                 (chan:chan-receive reply-chan
+                 (bob:channel-receive reply-chan
                                     :timeout (max 0 (/ (- deadline (get-internal-real-time))
                                                        internal-time-units-per-second)))
                (cond ((not got)
@@ -551,4 +551,4 @@
                      ((not (eql (second r) tag)))   ; a late answer to an earlier, timed-out call
                      ((eq (first r) :ok) (return (third r)))
                      (t (error 'owner-call-error :message (third r)))))))
-      (chan:chan-send *call-free* slot))))
+      (bob:channel-send *call-free* slot))))

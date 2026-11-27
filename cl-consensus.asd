@@ -7,7 +7,7 @@
   :version "0.1.0"
   :license "MIT"
   :depends-on ("natrium" "secp256k1-fast" "pagetree" "bordeaux-threads" "json-simple" "cl-transport"
-               "cl-transport/sockets" "cl-transport/http-server" "cl-transport/chan")
+               "cl-transport/sockets" "cl-transport/http-server" "bobbin")
   :serial t
   :components
   ((:module "src"
