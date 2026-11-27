@@ -13,16 +13,23 @@
 ;;;;   - The OWNER (the thread that started the net layer, normally the main thread) owns
 ;;;;     everything else.  Peers, handlers and the chain live there, and every handler runs
 ;;;;     there, when it PUMPS.
-;;;;   - Two CL-TRANSPORT.CHAN channels connect them: commands in (:listen :connect :send
-;;;;     :close :unlisten), events out (:accept :data :eof, replies, and :call -- see
-;;;;     OWNER-CALL).  A channel copies its message into the receiver's heap, so nothing is
-;;;;     shared.  On modus a CHAN is a MODUS:CHANNEL; on SBCL it is a locked queue of copies:
-;;;;     the same design, the same code.
+;;;;   - Two bobbin channels connect them: commands in (:listen :connect :send :close
+;;;;     :unlisten), events out (:accept :data :eof, and replies).  A channel copies its
+;;;;     message into the receiver's heap, so nothing is shared.  On modus a channel is a
+;;;;     MODUS:CHANNEL; on SBCL it is a locked queue of copies: the same design, the same code.
 ;;;;
-;;;; The owner learns about network input only when it pumps the event channel.  Every
-;;;; place cl-consensus waits for the network therefore waits through PAUSE-FOR (or
-;;;; WAIT-UNTIL, built on it): it pumps for that long, running handlers as messages arrive.
-;;;; A blocking read on a connection (CONN-READ: the outbound handshake) pumps too.
+;;;; THE PUMP IS BOBBIN'S OWNER LOOP (BOBBIN.OWNER).  The event channel is a SOURCE of that
+;;;; loop (ADD-OWNER-SOURCE, in START-NET): every pump drains it, an idle owner waits in it
+;;;; (so an event wakes it directly, as before), and a message to the owner's own inbox -- an
+;;;; OWNER-CALL -- wakes it there (%NET-WAKE).  PUMP, PAUSE-FOR,
+;;;; WAIT-UNTIL, PUMP-UNTIL and OWNER-CALL are bobbin's, re-exported here: so a program that also
+;;;; uses bobbin's lanes and timers (cl-deposits) is served by the same pump -- a lane waiting in
+;;;; PAUSE-FOR delivers network input, and a handshake waiting in CONN-READ runs lanes and timers.
+;;;;
+;;;; The owner learns about network input only when it pumps.  Every place cl-consensus waits
+;;;; for the network therefore waits through PAUSE-FOR (or WAIT-UNTIL, built on it): it pumps
+;;;; for that long, running handlers as messages arrive.  A blocking read on a connection
+;;;; (CONN-READ: the outbound handshake) pumps too.
 ;;;;
 ;;;; WHO MAY PUMP.  On modus only the owner: pumping touches the owner's tables.  On SBCL
 ;;;; any thread that waits on a peer (an IBD fetcher, a discovery dialler, the archive's
@@ -37,13 +44,11 @@
 ;;;; 8 peers fetching from this layer get ~37 MB/s in all, against ~150 from a thread per
 ;;;; inbound peer.
 ;;;;
-;;;; FOREIGN THREADS reach the owner by OWNER-CALL: a named function and plain arguments
-;;;; go to the owner as a :CALL event, which it runs while pumping, and the value comes back
-;;;; on a reply channel.  The JSON-RPC server and the control socket of SERVE-NODE use it, so
-;;;; their connection threads (cl-transport/http-server's) never touch the node's state.
-;;;;
-;;;; NOT CALLED "PAUSE": modus compiles (pause ...) as its spin-wait intrinsic whatever
-;;;; package the symbol is in, so a function named PAUSE is never called there.
+;;;; FOREIGN THREADS reach the owner by OWNER-CALL (bobbin's): a named function and plain
+;;;; arguments go to the owner's inbox, it runs them while pumping, and the value comes back on
+;;;; a reply channel.  The JSON-RPC server and the control socket of SERVE-NODE use it, so their
+;;;; connection threads (cl-transport/http-server's) never touch the node's state.  A call runs
+;;;; on the OWNER only (other pumping threads deliver network events, never calls).
 ;;;;
 ;;;; CONNECTS DO NOT BLOCK THE NET THREAD.  A :CONNECT starts a non-blocking connect and the
 ;;;; socket waits, with its own deadline, among the others the net thread polls: many dials
@@ -54,14 +59,17 @@
 ;;;; (A host NAME is still resolved on the net thread, blocking; peers are dialled by address.)
 ;;;;
 ;;;; OWNER TASKS.  Work that must run on the owner but on no schedule of its own -- the peer
-;;;; manager's top-up -- is an OWNER TASK (ADD-OWNER-TASK): a function the owner calls from
-;;;; PUMP every so often.  A task must not wait: it is called from inside whatever wait the
-;;;; owner is in (a handshake, a header sync), so it starts work and looks at its progress,
+;;;; manager's top-up -- is an OWNER TASK (ADD-OWNER-TASK): a bobbin timer, which the owner
+;;;; runs from PUMP every so often.  A task must not wait: it is called from inside whatever
+;;;; wait the owner is in (a handshake, a header sync), so it starts work and looks at its progress,
 ;;;; and the pumping that follows does the rest.
 
 (defpackage #:cl-consensus.netloop
   (:use #:cl)
-  (:local-nicknames (#:sock #:cl-transport.sockets) (#:bob #:bobbin))
+  (:local-nicknames (#:sock #:cl-transport.sockets) (#:bob #:bobbin) (#:own #:bobbin.owner))
+  ;; bobbin's owner loop, re-exported (one pump for every library in the process)
+  (:import-from #:bobbin.owner #:pause-for #:wait-until #:pump-until #:pump
+                #:owner-call #:owner-call-error)
   (:export #:start-net #:stop-net #:net-running-p
            #:pause-for #:wait-until #:pump-until #:pump
            #:netconn #:netconn-p #:netconn-id #:netconn-host #:netconn-port #:netconn-eof
@@ -82,14 +90,14 @@
   "Capacity of each of the two channels.  A full event channel makes the net thread wait
    (backpressure): input the owner is not pumping stays in the kernel.")
 
-(defconstant +call-slots+ 8 "How many OWNER-CALLs may be in flight at once.")
-
 ;;; ===========================================================================
 ;;; The net thread.  Everything below until "THE OWNER SIDE" runs there and keeps its
 ;;; state in locals: nothing it makes is stored anywhere the owner can reach.
 ;;; ===========================================================================
 
-(defun %emit (out event) (bob:channel-send out event))
+(defun %emit (out event)
+  (bob:channel-send out event)
+  (own:owner-wake 'cl-consensus.netloop))   ; an owner idle in some other wait wakes now
 
 (defconstant +max-queued+ (* 64 1024 1024)
   "A connection with more output queued than this is not reading: it is dropped (:EOF).")
@@ -311,12 +319,9 @@
 ;;; ===========================================================================
 
 (defvar *to-net* nil "CHAN: commands to the net thread.")
-(defvar *from-net* nil "CHAN: events from the net thread, and :CALLs from foreign threads.")
+(defvar *from-net* nil "CHAN: events from the net thread.")
 (defvar *net-thread* nil)
-(defvar *owner-thread* nil "The thread that started the net layer: the one OWNER TASKS run on.")
-(defvar *owner-tasks* '() "OTASKs, run from PUMP on the owner thread.")
-(defvar *call-free* nil "CHAN holding the numbers of the OWNER-CALL slots not in use.")
-(defvar *call-replies* nil "Vector of CHANs: OWNER-CALL slot -> its reply channel.")
+(defvar *owner-tasks* '() "(name . bobbin timer) of every owner task.")
 (defvar *next-id* 0)
 (defvar *conns* (make-hash-table))       ; id -> netconn
 (defvar *listeners* (make-hash-table))   ; id -> function of one netconn
@@ -350,16 +355,13 @@
   (%locked
     (unless *net-thread*
       (unless *to-net*                    ; made once: on modus a channel is never reclaimed
-        (let ((free (bob:make-channel :capacity 4096 :name "p2p call slots"))
-              (replies (make-array +call-slots+)))
-          (dotimes (i +call-slots+)
-            (setf (aref replies i) (bob:make-channel :capacity +chan-bytes+ :name "p2p call reply"))
-            (bob:channel-send free i))
-          (setf *to-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p commands")
-                *from-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p events")
-                *call-free* free *call-replies* replies)))
+        (setf *to-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p commands")
+              *from-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p events")))
       (bob:channel-drain *to-net*)
-      (setf *owner-thread* sb-thread:*current-thread*)
+      (own:start-owner)                   ; this thread owns the peers (and bobbin's owner loop)
+      ;; the event channel becomes a source of bobbin's pump: every pump drains it, an idle
+      ;; owner waits in it, and on SBCL other waiting threads drain it too
+      (own:add-owner-source 'cl-consensus.netloop '%net-drain :any-thread t :wake '%net-wake)
       (setf *net-thread* (sb-thread:make-thread #'%net-thread-main :name "cl-consensus net"
                                                                   :arguments (list *to-net* *from-net*)))
       (multiple-value-bind (ev ok) (bob:channel-receive *from-net* :timeout 30)
@@ -453,18 +455,10 @@
    setting it)."
   (%run-on-data c))
 
-(defun %run-call (ev)
-  "A :CALL event (OWNER-CALL): run the named function here and send back the value."
-  (destructuring-bind (op slot tag fname args) ev
-    (declare (ignore op))
-    (let ((reply (handler-case (list :ok tag (apply fname args))
-                   (serious-condition (e) (list :error tag (princ-to-string e))))))
-      (unless (ignore-errors (bob:channel-send (aref *call-replies* slot) reply :timeout 5))
-        (format t "~&[net] could not answer an owner-call of ~a~%" fname) (force-output)))))
-
 (defun %deliver (ev)
   "File one event (with *RX-LOCK* held)."
   (case (first ev)
+    (:wake)                               ; %NET-WAKE: only to end a wait
     (:connected
      (%locked (let ((c (gethash (second ev) *conns*)))
                 (when (and c (eq (netconn-state c) :connecting))
@@ -489,15 +483,15 @@
              (serious-condition (e)
                (format t "~&[net] accept handler error: ~a~%" e) (force-output)))
            (net-close nc))))
-    (:call (%run-call ev))
     (t (%locked (setf (gethash (second ev) *replies*) ev)))))
 
-(defun pump (&optional (timeout 0))
-  "Deliver what the net thread has sent: wait up to TIMEOUT seconds for the first event,
-   then take every event already waiting, and run the ON-DATA of every connection with new
-   input -- so handlers -- and listeners' accept functions and OWNER-CALLs.  T if anything
-   happened.  On SBCL several threads may pump at once: one takes the events, and all of
-   them run waiting connections' ON-DATA, so the work spreads over the waiting threads."
+(defun %net-drain (timeout)
+  "bobbin's owner loop drains the net layer through this (a SOURCE, added below): wait up to
+   TIMEOUT seconds for the first event, then take every event already waiting, and run the
+   ON-DATA of every connection with new input -- so handlers -- and listeners' accept
+   functions.  T if anything happened.  On SBCL several threads may pump at once (the source
+   is :ANY-THREAD): one takes the events, and all of them run waiting connections' ON-DATA, so
+   the work spreads over the waiting threads.  On the owner TIMEOUT is 0 (bobbin's pump waits)."
   (if (null *from-net*)
       (progn (when (plusp timeout) (sleep timeout)) nil)
       (let ((any nil) (received nil))
@@ -505,47 +499,24 @@
                  (setf received t)
                  (multiple-value-bind (ev ok) (bob:channel-receive *from-net* :timeout timeout)
                    (loop while ok do
-                     (setf any t)
+                     (unless (eq (first ev) :wake) (setf any t))
                      (%deliver ev)
                      (multiple-value-setq (ev ok) (bob:channel-try-receive *from-net*))))))
-          (cond ((sb-thread:holding-mutex-p *rx-lock*) (receive))      ; pumping inside a call
+          (cond ((sb-thread:holding-mutex-p *rx-lock*) (receive))      ; pumping inside a handler
                 ((sb-thread:grab-mutex *rx-lock* :waitp nil)
                  (unwind-protect (receive) (sb-thread:release-mutex *rx-lock*)))))
         (loop (let ((c (%pop-pending)))
                 (unless c (return))
                 (setf any t)
                 (%run-on-data c)))
-        (when (and *owner-tasks* (owner-thread-p)) (%run-owner-tasks))
         (when (and (not received) (not any) (plusp timeout))
           (sleep (min timeout 0.002)))     ; another thread is taking the events
         any)))
 
-(defun pause-for (seconds)
-  "Wait SECONDS, delivering network input (and running handlers) meanwhile.  Use this, not
-   SLEEP, wherever the wait is for a peer."
-  (let ((deadline (+ (get-internal-real-time) (* seconds internal-time-units-per-second))))
-    (loop (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
-            (when (<= left 0) (return))
-            (pump (min left 0.05))))))
-
-(defun wait-until (predicate &key (timeout 5) (step 0.05))
-  "Call PREDICATE until it is true or TIMEOUT seconds pass, pausing STEP between tries
-   (see PAUSE-FOR); its last value."
-  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
-    (loop (let ((v (funcall predicate)))
-            (when (or v (> (get-internal-real-time) deadline)) (return v)))
-          (pause-for step))))
-
-(defun pump-until (predicate &key (timeout 5) (slice 0.05))
-  "Pump until PREDICATE is true -- looked at after every delivery, so it returns as soon as
-   the input that makes it true has been handled -- or TIMEOUT seconds pass; its last value.
-   (WAIT-UNTIL pauses a whole STEP between tries.)"
-  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
-    (loop (let ((v (funcall predicate)))
-            (when v (return v))
-            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
-              (when (<= left 0) (return (funcall predicate)))
-              (pump (min left slice)))))))
+(defun %net-wake ()
+  "Make a %NET-DRAIN waiting on the event channel return (bobbin calls it, from any thread, when
+   a message reaches the owner's inbox while the owner waits here)."
+  (let ((ch *from-net*)) (when ch (bob:channel-send ch (list :wake) :timeout 0))))
 
 (defun net-listen (host port on-accept)
   "Listen on HOST:PORT (0 = any free port); call ON-ACCEPT with each new NETCONN, on the
@@ -586,38 +557,27 @@
 ;;; Owner tasks
 ;;; ---------------------------------------------------------------------------
 
-(defstruct otask name fn interval (next 0) (running nil))
-
 (defun owner-thread-p ()
-  "True on the thread that owns the net layer (the one that started it)."
-  (eq sb-thread:*current-thread* *owner-thread*))
+  "True on the owner thread (the one that started the net layer, or bobbin's owner)."
+  (own:owner-p))
 
 (defun add-owner-task (name fn &key (interval 0.05))
   "Call FN (no arguments) on the owner thread every INTERVAL seconds, from PUMP -- so while
    the owner waits for anything.  FN must not wait (see OWNER TASKS above); it is not called
    again while it runs, and an error in it is reported, not raised.  NAME (an EQUAL key)
-   replaces a task of that name.  Call it on the owner."
+   replaces a task of that name.  Call it on the owner.  (A bobbin timer, first run at once.)"
   (remove-owner-task name)
   (setf *owner-tasks*
         (append *owner-tasks*
-                (list (make-otask :name name :fn fn
-                                  :interval (round (* interval internal-time-units-per-second))))))
+                (list (cons name (own:every-seconds interval fn :name name :first 0)))))
   name)
 
 (defun remove-owner-task (name)
-  (setf *owner-tasks* (remove name *owner-tasks* :key #'otask-name :test #'equal))
+  (let ((e (assoc name *owner-tasks* :test #'equal)))
+    (when e
+      (own:cancel-timer (cdr e))
+      (setf *owner-tasks* (remove e *owner-tasks*))))
   nil)
-
-(defun %run-owner-tasks ()
-  (let ((now (get-internal-real-time)))
-    (dolist (tk *owner-tasks*)
-      (when (and (not (otask-running tk)) (>= now (otask-next tk)))
-        (setf (otask-running tk) t (otask-next tk) (+ now (otask-interval tk)))
-        (unwind-protect
-             (handler-case (funcall (otask-fn tk))
-               (serious-condition (e)
-                 (format t "~&[net] owner task ~a: ~a~%" (otask-name tk) e) (force-output)))
-          (setf (otask-running tk) nil))))))
 
 (defun conn-write (c bytes)
   "Send BYTES on C.  Allowed after EOF has been read: a half-closed peer may still be
@@ -665,37 +625,6 @@
     (when (= (netconn-start c) (netconn-end c)) (setf (netconn-start c) 0 (netconn-end c) 0))
     out))
 
-;;; ---------------------------------------------------------------------------
-;;; OWNER-CALL: run a function on the owner, from any thread.
-;;; ---------------------------------------------------------------------------
-
-(define-condition owner-call-error (error)
-  ((message :initarg :message :reader owner-call-error-message))
-  (:report (lambda (c s) (write-string (owner-call-error-message c) s))))
-
-(defun owner-call (fname args &key (timeout 60))
-  "Run (APPLY FNAME ARGS) on the owner thread, the next time it pumps, and return its value.
-   FNAME is a SYMBOL (a function made on another thread cannot cross on modus); ARGS and the
-   value must be plain data (CL-TRANSPORT.CHAN copies them).  An error in the call, or no
-   answer within TIMEOUT seconds, signals OWNER-CALL-ERROR.  For threads that are NOT the
-   owner -- an HTTP server's connection threads; never call it from a handler."
-  (unless *from-net* (error 'owner-call-error :message "the net layer is not running"))
-  (multiple-value-bind (slot ok) (bob:channel-receive *call-free* :timeout timeout)
-    (unless ok (error 'owner-call-error :message "every owner-call slot is busy"))
-    (unwind-protect
-         (let ((reply-chan (aref *call-replies* slot))
-               (tag (get-internal-real-time))
-               (deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
-           (bob:channel-send *from-net* (list :call slot tag fname args))
-           (loop
-             (multiple-value-bind (r got)
-                 (bob:channel-receive reply-chan
-                                    :timeout (max 0 (/ (- deadline (get-internal-real-time))
-                                                       internal-time-units-per-second)))
-               (cond ((not got)
-                      (error 'owner-call-error :message (format nil "the owner did not run ~a within ~ds"
-                                                                fname timeout)))
-                     ((not (eql (second r) tag)))   ; a late answer to an earlier, timed-out call
-                     ((eq (first r) :ok) (return (third r)))
-                     (t (error 'owner-call-error :message (third r)))))))
-      (bob:channel-send *call-free* slot))))
+;;; OWNER-CALL (run a function on the owner, from any thread) is bobbin's: BOBBIN.OWNER:OWNER-CALL,
+;;; re-exported with its condition OWNER-CALL-ERROR.  It needs an owner (START-NET makes this
+;;; thread bobbin's owner), not a running net thread.
