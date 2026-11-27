@@ -58,6 +58,13 @@
 ;;;; signals OPERATION-IN-PROGRESS for EINPROGRESS and has WAIT-UNTIL-FD-USABLE :OUTPUT.
 ;;;; (A host NAME is still resolved on the net thread, blocking; peers are dialled by address.)
 ;;;;
+;;;; THROUGH A SOCKS5 PROXY (Tor's SocksPort, cl-tor's in-process proxy, any SOCKS5 proxy) a
+;;;; dial is the same thing: a non-blocking connect to the proxy, then the SOCKS5 handshake
+;;;; spoken by the net thread as the proxy's replies arrive (see %SOCKS-STEP), under the
+;;;; dial's one deadline; :CONNECTED once the proxy has connected the target.  So a Tor peer
+;;;; -- a .onion one included -- is an ordinary connection: no stream, no reader thread, and
+;;;; as many dials in flight as for clearnet.
+;;;;
 ;;;; OWNER TASKS.  Work that must run on the owner but on no schedule of its own -- the peer
 ;;;; manager's top-up -- is an OWNER TASK (ADD-OWNER-TASK): a bobbin timer, which the owner
 ;;;; runs from PUMP every so often.  A task must not wait: it is called from inside whatever
@@ -118,6 +125,99 @@
            (if (and (integerp n) (plusp n)) n 0))
       (ignore-errors (setf (sb-bsd-sockets:non-blocking-mode sock) nil)))))
 
+;;; --- SOCKS5 (RFC 1928, with RFC 1929 username/password), spoken by the net thread ---
+;;;
+;;; A :CONNECT may name a PROXY: the net thread then connects to the proxy instead, and
+;;; before the connection is reported :CONNECTED it speaks SOCKS5 to it -- greeting, the
+;;; optional username/password, CONNECT to the target -- as input arrives, like any other
+;;; connection's input, under the dial's one deadline.  The target goes as a domain name
+;;; (ATYP 3) unless it is a dotted quad, so the proxy resolves it (no local DNS lookup for a
+;;; peer reached through Tor; a .onion name only means anything to the proxy).  Many such
+;;; handshakes are in flight at once; none waits.
+
+(defun %octets (&rest parts)
+  "One octet vector of PARTS: integers (one byte each) and octet vectors."
+  (let* ((n (loop for x in parts sum (if (integerp x) 1 (length x))))
+         (v (make-array n :element-type '(unsigned-byte 8))) (i 0))
+    (dolist (x parts v)
+      (if (integerp x)
+          (progn (setf (aref v i) x) (incf i))
+          (progn (replace v x :start1 i) (incf i (length x)))))))
+
+(defun %ascii (string)
+  (let ((v (make-array (length string) :element-type '(unsigned-byte 8))))
+    (dotimes (i (length string) v)
+      (let ((c (char-code (char string i))))
+        (when (> c 127) (error "SOCKS5: not an ASCII name: ~a" string))
+        (setf (aref v i) c)))))
+
+(defun %socks-greeting (user)
+  ;; version 5; no authentication, and username/password when we have credentials
+  (if user (%octets 5 2 0 2) (%octets 5 1 0)))
+
+(defun %socks-auth (user pass)
+  (let ((u (%ascii user)) (p (%ascii (or pass ""))))
+    (when (or (> (length u) 255) (> (length p) 255)) (error "SOCKS5: credentials too long"))
+    (%octets 1 (length u) u (length p) p)))
+
+(defun %socks-connect-request (host port)
+  (let ((quad (sock:dotted-quad host)))
+    (if quad
+        (%octets 5 1 0 1 (coerce quad '(simple-array (unsigned-byte 8) (*)))
+                 (ldb (byte 8 8) port) (ldb (byte 8 0) port))
+        (let ((name (%ascii host)))
+          (when (> (length name) 255) (error "SOCKS5: host name too long: ~a" host))
+          (%octets 5 1 0 3 (length name) name (ldb (byte 8 8) port) (ldb (byte 8 0) port))))))
+
+(defun %socks-reply-text (code)
+  (case code
+    (1 "general SOCKS server failure") (2 "connection not allowed by ruleset")
+    (3 "network unreachable") (4 "host unreachable") (5 "connection refused")
+    (6 "TTL expired") (7 "command not supported") (8 "address type not supported")
+    ;; Tor's extended replies (onion services)
+    (#xF0 "onion service descriptor can not be found") (#xF1 "onion service descriptor is invalid")
+    (#xF2 "onion service introduction failed") (#xF3 "onion service rendezvous failed")
+    (#xF4 "onion service missing client authorization") (#xF5 "onion service wrong client authorization")
+    (#xF6 "onion service invalid address") (#xF7 "onion service introduction timed out")
+    (t (format nil "reply ~d" code))))
+
+(defun %socks-step (st)
+  "Advance SOCKS state ST (a vector: phase inbuf host port user pass deadline) over the bytes
+   in its INBUF.  Values: what to send now (an octet vector or NIL), and the outcome --
+   NIL (more input needed), :DONE (the connection is through; INBUF holds what followed the
+   reply), or a string (why it failed)."
+  (let ((buf (svref st 1)))
+    (flet ((need (n) (< (length buf) n))
+           (consume (n) (setf (svref st 1) (subseq buf n))))
+      (ecase (svref st 0)
+        (:greet
+         (cond ((need 2) (values nil nil))
+               ((/= (aref buf 0) 5) (values nil "not a SOCKS5 proxy"))
+               ((and (= (aref buf 1) 2) (svref st 4))
+                (consume 2) (setf (svref st 0) :auth)
+                (values (%socks-auth (svref st 4) (svref st 5)) nil))
+               ((= (aref buf 1) 0)
+                (consume 2) (setf (svref st 0) :reply)
+                (values (%socks-connect-request (svref st 2) (svref st 3)) nil))
+               (t (values nil "SOCKS5 proxy accepts none of our authentication methods"))))
+        (:auth
+         (cond ((need 2) (values nil nil))
+               ((/= (aref buf 1) 0) (values nil "SOCKS5 proxy rejected the username/password"))
+               (t (consume 2) (setf (svref st 0) :reply)
+                  (values (%socks-connect-request (svref st 2) (svref st 3)) nil))))
+        (:reply
+         (cond ((need 2) (values nil nil))
+               ((/= (aref buf 0) 5) (values nil "SOCKS5: bad reply"))
+               ((/= (aref buf 1) 0)
+                (values nil (format nil "SOCKS5: ~a" (%socks-reply-text (aref buf 1)))))
+               ((need 5) (values nil nil))
+               (t (let ((total (case (aref buf 3)
+                                 (1 10) (4 22) (3 (+ 7 (aref buf 4)))
+                                 (t nil))))
+                    (cond ((null total) (values nil "SOCKS5: bad address type in reply"))
+                          ((need total) (values nil nil))
+                          (t (consume total) (setf (svref st 0) :done) (values nil :done)))))))))))
+
 (defun %net-thread-main (in out)
   "The net thread's whole life: run commands from IN, report on OUT, until :QUIT."
   (let ((conns (make-hash-table))           ; id -> tcp-socket
@@ -129,6 +229,8 @@
         (queued (make-hash-table))          ; id -> bytes in OUTQ
         (closing (make-hash-table))         ; id -> socket the owner closed, output still queued
         (connecting (make-hash-table))      ; id -> (sb-bsd-socket . deadline): connect in flight
+        (socks (make-hash-table))           ; id -> SOCKS state (%SOCKS-STEP): connected to its
+                                            ; proxy, handshake not finished; in CONNS, not reported
         (next 1000000))                     ; ids for accepted connections
     ;; A WRITE NEVER WAITS.  This one thread is also the reader of every socket, the far end
     ;; of a loopback dial included: a blocking send to a peer that is not reading -- or one
@@ -138,10 +240,58 @@
                ;; a connect has completed: SOCK becomes connection ID
                (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
                (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
-               (let ((s (sock:tcp-socket-from sock)))
+               (let ((s (sock:tcp-socket-from sock)) (st (gethash id socks)))
                  (setf (gethash id conns) s (gethash s ids) id)
-                 (%emit out (list :connected id))))
+                 (if st
+                     (enqueue id (%socks-greeting (svref st 4)))   ; reported when through
+                     (%emit out (list :connected id)))))
+             (socks-fail (id why)
+               (remhash id socks)
+               (drop-output id)
+               (let ((s (forget id)))
+                 (when s (sock:tcp-close s :abort t)))
+               (%emit out (list :error id why)))
+             (socks-input (id octets eof)
+               ;; bytes from a proxy whose handshake is still running
+               (let ((st (gethash id socks)))
+                 (setf (svref st 1) (concatenate '(simple-array (unsigned-byte 8) (*))
+                                                 (svref st 1) octets))
+                 (loop
+                   (multiple-value-bind (send outcome)
+                       (handler-case (%socks-step st)
+                         (serious-condition (e) (values nil (princ-to-string e))))
+                     (when send (enqueue id send))
+                     (cond ((stringp outcome) (return (socks-fail id outcome)))
+                           ((eq outcome :done)
+                            (remhash id socks)
+                            (%emit out (list :connected id))
+                            (when (plusp (length (svref st 1)))
+                              (%emit out (list :data id (svref st 1))))
+                            (when eof
+                              (setf (gethash id rdone) t)
+                              (%emit out (list :eof id)))
+                            (return))
+                           ((null send)       ; needs more input
+                            (when eof (socks-fail id "SOCKS5 proxy closed the connection"))
+                            (return)))))))
+             (check-socks ()
+               (let ((now (get-internal-real-time)) (late '()))
+                 (maphash (lambda (id st) (when (> now (svref st 6)) (push id late))) socks)
+                 (dolist (id late) (socks-fail id "SOCKS5 handshake timed out"))))
+             (enqueue (id v)
+               ;; queue V for connection ID and send what its socket takes now
+               (let ((s (gethash id conns)))
+                 (when (and s (plusp (length v)))
+                   (let ((q (or (gethash id outq) (list 0))))
+                     (setf (gethash id outq) (nconc q (list v)))
+                     (incf (gethash id queued 0) (length v))
+                     (cond ((> (gethash id queued 0) +max-queued+)
+                            (drop-output id) (forget id)
+                            (sock:tcp-close s :abort t)
+                            (%emit out (list :eof id)))
+                           (t (flush id (sock:tcp-socket-sock s))))))))
              (connect-failed (id sock why)
+               (remhash id socks)
                (ignore-errors (sb-bsd-sockets:socket-close sock))
                (%emit out (list :error id why)))
              (check-connecting ()
@@ -211,36 +361,37 @@
                       (serious-condition (e)
                         (%emit out (list :error id (princ-to-string e))))))
                    (:connect
-                    ;; start a non-blocking connect; CHECK-CONNECTING finishes it
-                    (let ((sk nil))
+                    ;; start a non-blocking connect; CHECK-CONNECTING finishes it.  With a
+                    ;; PROXY (host port user pass) the connect is to the proxy, and the SOCKS5
+                    ;; handshake follows (SOCKS-INPUT) before :CONNECTED.
+                    (let ((sk nil) (proxy (sixth cmd)))
                       (handler-case
-                          (let ((addr (sock:resolve-host (third cmd)))
-                                (deadline (+ (get-internal-real-time)
-                                             (round (* (or (fifth cmd) 15)
-                                                       internal-time-units-per-second)))))
+                          (let* ((deadline (+ (get-internal-real-time)
+                                              (round (* (or (fifth cmd) 15)
+                                                        internal-time-units-per-second))))
+                                 (addr (sock:resolve-host (if proxy (first proxy) (third cmd)))))
+                            (when proxy
+                              (setf (gethash id socks)
+                                    (vector :greet (make-array 0 :element-type '(unsigned-byte 8))
+                                            (third cmd) (fourth cmd) (third proxy) (fourth proxy)
+                                            deadline)))
                             (setf sk (make-instance 'sb-bsd-sockets:inet-socket
                                                     :type :stream :protocol :tcp))
                             (setf (sb-bsd-sockets:non-blocking-mode sk) t)
-                            (if (handler-case (progn (sb-bsd-sockets:socket-connect sk addr (fourth cmd)) t)
+                            (if (handler-case (progn (sb-bsd-sockets:socket-connect
+                                                      sk addr (if proxy (second proxy) (fourth cmd)))
+                                                     t)
                                   (sb-bsd-sockets:operation-in-progress () nil))
                                 (connected id sk)
                                 (setf (gethash id connecting) (cons sk deadline))))
                         (serious-condition (e)
+                          (remhash id socks)
                           (if sk
                               (connect-failed id sk (princ-to-string e))
                               (%emit out (list :error id (princ-to-string e))))))))
-                   (:send
-                    (let ((s (gethash id conns)) (v (third cmd)))
-                      (when (and s (plusp (length v)))
-                        (let ((q (or (gethash id outq) (list 0))))
-                          (setf (gethash id outq) (nconc q (list v)))
-                          (incf (gethash id queued 0) (length v))
-                          (cond ((> (gethash id queued 0) +max-queued+)
-                                 (drop-output id) (forget id)
-                                 (sock:tcp-close s :abort t)
-                                 (%emit out (list :eof id)))
-                                (t (flush id (sock:tcp-socket-sock s))))))))
+                   (:send (enqueue id (third cmd)))
                    (:close
+                    (remhash id socks)
                     (let ((pend (gethash id connecting)))   ; a dial given up on
                       (when pend
                         (remhash id connecting)
@@ -276,6 +427,9 @@
                                 (setf (gethash cid conns) c (gethash c ids) cid)
                                 (multiple-value-bind (host port) (sock:tcp-peer c)
                                   (%emit out (list :accept id cid (or host "inbound") (or port 0))))))))
+                         ((gethash id socks)
+                          (multiple-value-bind (octets eof) (sock:tcp-read-available s)
+                            (socks-input id octets eof)))
                          (t
                           (multiple-value-bind (octets eof) (sock:tcp-read-available s)
                             (when (plusp (length octets))
@@ -295,6 +449,7 @@
         (let ((busy (poll)))
           (when (and (plusp (hash-table-count connecting)) (check-connecting))
             (setf busy t))
+          (when (plusp (hash-table-count socks)) (check-socks))
           (when (plusp (hash-table-count outq)) (flush-all))
           (unless busy
             ;; idle: wait for a command, but not long, so the sockets are looked at (and the
@@ -302,7 +457,9 @@
             ;; (shorter while connects are in flight: a loopback or LAN connect completes in
             ;; microseconds, and its dialler is waiting for the answer)
             (multiple-value-bind (cmd ok)
-                (bob:channel-receive in :timeout (if (plusp (hash-table-count connecting)) 0.0002 0.002))
+                (bob:channel-receive in :timeout (if (or (plusp (hash-table-count connecting))
+                                                         (plusp (hash-table-count socks)))
+                                                     0.0002 0.002))
               (when (and ok (not (command cmd)))
                 (return-from %net-thread-main nil)))))))))
 
@@ -532,20 +689,29 @@
   (%locked (remhash listener-id *listeners*))
   (when *net-thread* (bob:channel-send *to-net* (list :close listener-id))))
 
-(defun net-connect-start (host port &key (timeout 15))
+(defun net-connect-start (host port &key (timeout 15) proxy)
   "Start connecting to HOST:PORT and return at once: a NETCONN in state :CONNECTING, which
    becomes :OPEN or :FAILED (NETCONN-ERROR says why; after TIMEOUT seconds at the latest)
    as the owner pumps.  Writes before it is open are queued by nobody: wait for :OPEN.
-   NET-CLOSE gives the dial up."
+   NET-CLOSE gives the dial up.
+
+   PROXY, a list (PROXY-HOST PROXY-PORT &optional USER PASSWORD), reaches HOST:PORT through
+   that SOCKS5 proxy instead: the net thread connects to the proxy and does the SOCKS5
+   handshake (HOST sent as a name, resolved by the proxy), all within TIMEOUT, and the
+   connection is :OPEN once the proxy has connected it -- an ordinary connection from then
+   on.  USER/PASSWORD are offered as RFC 1929 credentials (Tor isolates streams by them)."
   (let* ((id (%locked (incf *next-id*)))
          (c (make-netconn :id id :host host :port port :state :connecting)))
     (%locked (setf (gethash id *conns*) c))   ; before the reply: data may follow it
-    (%send-command (list :connect id host port timeout))
+    (%send-command (list :connect id host port timeout
+                         (and proxy (list (first proxy) (second proxy)
+                                          (third proxy) (fourth proxy)))))
     c))
 
-(defun net-connect (host port &key (timeout 15))
-  "A connected NETCONN to HOST:PORT (pumping until it is), or an error."
-  (let ((c (net-connect-start host port :timeout timeout)))
+(defun net-connect (host port &key (timeout 15) proxy)
+  "A connected NETCONN to HOST:PORT (pumping until it is), or an error.  PROXY: see
+   NET-CONNECT-START."
+  (let ((c (net-connect-start host port :timeout timeout :proxy proxy)))
     ;; the net thread answers by TIMEOUT; the slack covers a slow channel
     (pump-until (lambda () (not (eq (netconn-state c) :connecting))) :timeout (+ timeout 5))
     (case (netconn-state c)

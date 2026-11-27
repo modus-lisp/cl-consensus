@@ -50,13 +50,16 @@
      (:file "rpc-wallet")     ; wallet-backed JSON-RPC (getnewaddress/sendtoaddress/...)
      (:file "taproot-script")))))  ; BIP341 taproot script-path spend construction
 
-;;; Optional: enable dialing .onion peers.  Loading this pulls in cl-tor's :tor
-;;; backend (via cl-tor-transport) and registers it with cl-transport, so the
-;;; peer-manager starts connecting to the .onion peers in its directory.  Kept
+;;; Optional: Tor in this process.  Loading this pulls in cl-tor (via cl-tor-transport):
+;;; :tor dials -- and .onion ones, which the peer manager then makes from its directory --
+;;; go through cl-tor's SOCKS5 proxy, started on first use (src/tor-proxy.lisp), unless
+;;; CL-CONSENSUS.PEER:*TOR-PROXY* names a tor daemon's; and the node can run its own onion
+;;; service.  Kept
 ;;; separate so the core node has no hard dependency on cl-tor / cl+ssl — load
 ;;; "cl-consensus/tor" instead of "cl-consensus" when you want onion peering.
 (defsystem "cl-consensus/tor"
   :description "cl-consensus plus the cl-tor :tor backend, so .onion peers are dialable
                 AND the node can run its own v3 onion service (inbound over Tor)."
   :depends-on ("cl-consensus" "cl-tor-transport")
-  :components ((:module "src" :components ((:file "onion-service")))))
+  :components ((:module "src" :components ((:file "onion-service")
+                                           (:file "tor-proxy")))))   ; cl-tor's SOCKS5 proxy, for :tor dials

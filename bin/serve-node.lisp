@@ -21,17 +21,28 @@
 
 ;; OUTBOUND transport + optional Tor.  ONION=1 dials .onion peers (clearnet stays on
 ;; PEER_TRANSPORT); PEER_TRANSPORT=tor routes ALL public peers over Tor; ONION_SERVICE=1
-;; runs our own v3 onion service (inbound peers over Tor).  Any of these pulls the
-;; optional Tor provider (cl-tor via seal); nothing Tor loads otherwise.
+;; runs our own v3 onion service (inbound peers over Tor).  Tor dials go through a SOCKS5
+;; proxy: TOR_PROXY=host:port names one (a tor daemon's SocksPort), else cl-tor's own is
+;; started in this process (cl-consensus/tor, cl-tor via seal).  PEER_TRANSPORT=socks5 goes
+;; through SOCKS_PROXY=host:port (default 127.0.0.1:9050).  Nothing Tor loads otherwise.
 (defparameter *onion-service-p* (%env-flag "ONION_SERVICE"))
-(let ((tp (sb-ext:posix-getenv "PEER_TRANSPORT")))
-  (when (or *onion-service-p* (%env-flag "ONION") (and tp (string-equal tp "tor")))
-    (handler-bind ((warning #'muffle-warning))
-      (asdf:load-system (if *onion-service-p* "cl-consensus/tor" "cl-tor-transport"))))
-  (setf cl-consensus.peer:*peer-transport*
-        (cond ((and tp (string-equal tp "tor")) :tor)
-              ((and tp (string-equal tp "socks5")) :socks5)
-              (t :direct))))
+(flet ((hostport (e) (let ((c (position #\: e :from-end t)))
+                       (cons (subseq e 0 c) (parse-integer e :start (1+ c))))))
+  (let ((tp (sb-ext:posix-getenv "PEER_TRANSPORT"))
+        (tor-proxy (%env "TOR_PROXY")) (socks-proxy (%env "SOCKS_PROXY")))
+    (when (and tor-proxy (string/= tor-proxy ""))
+      (setf cl-consensus.peer:*tor-proxy* (hostport tor-proxy)))
+    (when (and socks-proxy (string/= socks-proxy ""))
+      (setf cl-transport:*socks-proxy* (hostport socks-proxy)))
+    (when (or *onion-service-p*
+              (and (null cl-consensus.peer:*tor-proxy*)
+                   (or (%env-flag "ONION") (and tp (string-equal tp "tor")))))
+      (handler-bind ((warning #'muffle-warning))
+        (asdf:load-system "cl-consensus/tor")))
+    (setf cl-consensus.peer:*peer-transport*
+          (cond ((and tp (string-equal tp "tor")) :tor)
+                ((and tp (string-equal tp "socks5")) :socks5)
+                (t :direct)))))
 
 ;; NETWORK picks the chain: mainnet (default) | testnet | regtest | signet.
 ;;

@@ -14,9 +14,12 @@
 ;;;; CONNECT-PEER waits for, pumping), inbound ACCEPT-NETCONN -- so a node that dials itself
 ;;;; on one thread cannot deadlock, and a discovery batch handshakes every dial at once.
 ;;;;
-;;;; A peer over another transport (:tor, :socks5: a Lisp stream from cl-transport's
-;;;; DIAL, or an onion service's rendezvous stream) keeps a reader thread, as before: its
-;;;; stream belongs to the thread that made it.
+;;;; An OUTBOUND peer over :TOR or :SOCKS5 -- a .onion one included -- is a net-layer
+;;;; connection too: the net thread connects to the SOCKS5 proxy and speaks the SOCKS5
+;;;; handshake itself (netloop.lisp), and from then on the peer is like any other.  Which
+;;;; proxy: PEER-PROXY.  Only an INBOUND peer over an onion service's rendezvous stream
+;;;; (ACCEPT-PEER-STREAM) still has a reader thread: its stream belongs to the thread that
+;;;; made it.
 
 
 (defpackage #:cl-consensus.peer
@@ -33,7 +36,7 @@
    #:start-read-loop #:run-read-loop #:accept-peer #:accept-peer-stream #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
    #:send-getaddr #:parse-addr-payload #:parse-addrv2-payload #:enable-discovery
    #:build-addrv2-message #:onion-addrv2-entry #:announce-address
-   #:tor-available-p #:%onion-host-p
+   #:tor-available-p #:%onion-host-p #:peer-proxy #:*tor-proxy* #:*tor-proxy-hook* #:*tor-isolate*
    #:*default-user-agent* #:*protocol-version* #:*peer-transport* #:*advertised-services* #:peer-closer))
 
 (in-package #:cl-consensus.peer)
@@ -44,10 +47,27 @@
   "Reject P2P messages larger than this before allocating the payload (DoS guard).")
 
 (defparameter *peer-transport* :direct
-  "Transport for OUTBOUND peer connections (CONNECT-PEER): :direct | :socks5 | :tor.
-   :direct is plain TCP (unchanged behaviour); :tor routes through cl-transport's
-   native Tor circuits (hides our IP); :socks5 through an external proxy.  Inbound
-   (ACCEPT-PEER) is always direct.")
+  "Transport for OUTBOUND peer connections (CONNECT-PEER, discovery's dials): :direct |
+   :socks5 | :tor.  :direct is plain TCP; :socks5 goes through the SOCKS5 proxy
+   CL-TRANSPORT:*SOCKS-PROXY*; :tor through a SOCKS5 proxy into Tor (*TOR-PROXY*, see
+   PEER-PROXY), which hides our IP.  A .onion peer always goes through Tor, a loopback or
+   LAN peer always direct.  Inbound (ACCEPT-PEER) is always direct.")
+
+(defvar *tor-proxy* nil
+  "Where :TOR dials go: NIL, or (HOST . PORT) of a SOCKS5 proxy into Tor -- a tor daemon's
+   SocksPort, or cl-tor's in-process proxy (CL-CONSENSUS.ONION-SERVICE:START-TOR-PROXY sets
+   it).  NIL: *TOR-PROXY-HOOK* is asked for one, else CL-TRANSPORT:*SOCKS-PROXY* is used
+   (127.0.0.1:9050 by default, Tor's own SocksPort).")
+
+(defvar *tor-proxy-hook* nil
+  "NIL, or a function of no arguments returning (HOST . PORT) of a SOCKS5 proxy into Tor,
+   asked when *TOR-PROXY* is NIL (on the owner, at the first :TOR dial).  Loading
+   cl-consensus/tor sets it to start cl-tor's in-process proxy.")
+
+(defvar *tor-isolate* t
+  "When true, every :TOR dial offers the proxy fresh random SOCKS5 credentials, so Tor puts
+   each peer on a circuit of its own (IsolateSOCKSAuth, Tor's default; Bitcoin Core's
+   -proxyrandomize).  A proxy that does not ask for credentials ignores them.")
 
 (defparameter *advertised-services* (logior w:+services-network+ w:+services-witness+)
   "The service bits we advertise to inbound peers.  A pruned node sets this to
@@ -330,79 +350,54 @@
   (onion:onion-valid-p host))
 
 (defun tor-available-p ()
-  "T if a :tor backend is registered with cl-transport — i.e. cl-tor-transport is
-   loaded.  Callers gate .onion dialing on this so the core node stays usable
-   without the (optional) onion-service client."
-  (tr:transport-available-p :tor))
+  "T if this node has been told it can reach Tor: *TOR-PROXY* or *TOR-PROXY-HOOK* is set,
+   or cl-tor-transport is loaded (cl-transport has a :tor backend).  Callers gate .onion
+   dialing on this so the core node stays usable without Tor."
+  (and (or *tor-proxy* *tor-proxy-hook* (tr:transport-available-p :tor)) t))
+
+(defun %tor-proxy ()
+  (or *tor-proxy*
+      (and *tor-proxy-hook* (setf *tor-proxy* (funcall *tor-proxy-hook*)))
+      tr:*socks-proxy*))
+
+(defun peer-proxy (host &optional (transport *peer-transport*))
+  "How an outbound dial of HOST goes: NIL for plain TCP, else the SOCKS5 proxy, a list
+   (PROXY-HOST PROXY-PORT USER PASSWORD) for NETLOOP:NET-CONNECT-START.  A .onion HOST goes
+   through Tor whatever TRANSPORT is; a loopback or LAN HOST goes direct (a Tor exit cannot
+   reach it)."
+  (cond ((%onion-host-p host) (setf transport :tor))
+        ((%private-host-p host) (setf transport :direct)))
+  (ecase transport
+    (:direct nil)
+    (:socks5 (let ((pr tr:*socks-proxy*)) (list (car pr) (cdr pr) nil nil)))
+    (:tor (let ((pr (%tor-proxy)))
+            (if *tor-isolate*
+                (list (car pr) (cdr pr) (format nil "cl-consensus-~a" (%random-hex)) (%random-hex))
+                (list (car pr) (cdr pr) nil nil))))))
+
+(defun %random-hex ()
+  ;; 64 bits, 16 at a time: modus's RANDOM of a bignum limit answers below 2^30
+  (format nil "~{~4,'0x~}" (loop repeat 4 collect (random 65536))))
 
 (defun connect-peer (host &key (port (w:net-port w:*network*))
                                (start-height 0) (verbose nil)
                                (timeout 15) (defer-loop nil)
                                (transport *peer-transport*))
-  "Open a connection to HOST:PORT over TRANSPORT (default *PEER-TRANSPORT*) and
-   complete the version/verack handshake.  Returns a live PEER with its read loop
-   running, or signals on failure.  With :DEFER-LOOP the handshake completes but the
-   async read loop is NOT started — the caller must call START-READ-LOOP from a
-   long-lived thread (see its docstring)."
-  (cond ((%onion-host-p host) (setf transport :tor))        ; .onion requires the onion client
-        ((and (not (eq transport :direct)) (%private-host-p host))
-         (setf transport :direct)))       ; LAN/loopback peers can't route through Tor
-  (when (eq transport :direct)
-    ;; a net-layer connection: the handshake runs as input arrives (START-OUTBOUND-HANDSHAKE),
-    ;; and this waits for it, pumping
-    (let* ((c (nl:net-connect host port :timeout timeout))
-           (p (start-outbound-handshake c :start-height start-height :verbose verbose
-                                          :timeout timeout)))
-      (nl:pump-until (lambda () (not (eq (handshake-status p) :pending))) :timeout (+ timeout 1))
-      (unless (eq (handshake-status p) :done)
-        (%handshake-failed p "handshake timed out")
-        (error "~a" (or (peer-hs-error p) "handshake failed")))
-      (return-from connect-peer (if defer-loop p (start-read-loop p)))))
-  (multiple-value-bind (stream closer)
-      (if (eq transport :direct)
-          (let ((c (nl:net-connect host port :timeout timeout)))
-            (values c (lambda () (nl:net-close c))))
-          (tr:dial host port :transport transport :timeout timeout))
-    (let ((p (make-peer :host host :port port :stream stream :closer closer
-                        :verbose verbose
-                        :connected-at (get-universal-time)))
-          (ok nil))
-      (unwind-protect
-           (progn
-             ;; --- handshake (synchronous, TIME-BOUNDED) ---
-             ;; A :tor gray-stream read has no socket input-timeout (unlike a socket
-             ;; stream), so bound the whole handshake here — otherwise a peer that
-             ;; opens the stream but never sends `version` parks this call forever,
-             ;; which on a :tor failover dial could wedge the UTXO-writer follow loop.
-             ;; (A :direct peer never gets here: see START-OUTBOUND-HANDSHAKE above.)
-             (flet ((handshake ()
-               (send p "version" (build-version-payload :start-height start-height))
-               (let ((got-version nil) (got-verack nil))
-                 (loop until (and got-version got-verack) do
-                   (multiple-value-bind (command payload) (read-message p)
-                     (unless command (error "peer ~a closed during handshake" (peer-addr p)))
-                     (peer-log p "<- ~a (~d bytes)" command (length payload))
-                     (cond
-                       ((string= command "version")
-                        (multiple-value-bind (v s sv h) (parse-version-payload payload)
-                          (setf (peer-version p) v (peer-services p) s
-                                (peer-subver p) sv (peer-height p) h)
-                          (setf got-version t)
-                          ;; BIP155: signal we understand addrv2 (must precede verack) so
-                          ;; the peer gossips Tor v3 / other addrs; then ack.
-                          (send p "sendaddrv2" #())
-                          (send p "verack" #())))
-                       ((string= command "verack") (setf got-verack t))
-                       ((string= command "wtxidrelay") nil)
-                       ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
-                       (t nil)))))))
-               (sb-ext:with-timeout timeout (handshake)))
-             (setf ok t))
-        ;; on handshake failure/timeout, tear the connection down (don't leak a Tor
-        ;; circuit or socket); the condition then propagates to the caller.
-        (unless ok (ignore-errors (funcall closer))))
-      ;; --- go async (unless the caller defers the loop to its own thread) ---
-      (if defer-loop p (start-read-loop p)))))
+  "Open a connection to HOST:PORT over TRANSPORT (default *PEER-TRANSPORT*; see PEER-PROXY)
+   and complete the version/verack handshake, pumping meanwhile.  Returns a live PEER whose
+   messages reach its handlers, or signals on failure.  With :DEFER-LOOP the handshake
+   completes but dispatch does not start until START-READ-LOOP."
+  ;; a net-layer connection -- straight to HOST, or through a SOCKS5 proxy (PEER-PROXY):
+  ;; the handshake runs as input arrives (START-OUTBOUND-HANDSHAKE), and this waits for it,
+  ;; pumping
+  (let* ((c (nl:net-connect host port :timeout timeout :proxy (peer-proxy host transport)))
+         (p (start-outbound-handshake c :start-height start-height :verbose verbose
+                                        :timeout timeout)))
+    (nl:pump-until (lambda () (not (eq (handshake-status p) :pending))) :timeout (+ timeout 1))
+    (unless (eq (handshake-status p) :done)
+      (%handshake-failed p "handshake timed out")
+      (error "~a" (or (peer-hs-error p) "handshake failed")))
+    (if defer-loop p (start-read-loop p))))
 
 (defun peer-handshake-error (p) (peer-hs-error p))
 

@@ -26,7 +26,8 @@
                     (#:json #:json-simple) (#:bt #:bordeaux-threads))
   (:export #:start #:stop #:reload! #:*rpc-port* #:*rpc-host* #:start-rpc-server #:*control-port* #:rpc-call
            #:serve-node #:*utxo* #:*mempool* #:*onion-service-hook* #:live-peers
-           #:start-peer-manager #:stop-peer-manager #:*peer-manager* #:extra-peers))
+           #:start-peer-manager #:stop-peer-manager #:*peer-manager* #:extra-peers
+           #:*onion-target* #:*onion-dial-timeout* #:*tor-dir-path*))
 
 (in-package #:cl-consensus.node)
 
@@ -651,8 +652,8 @@
 
 (defvar *onion-target* 2
   "How many live .onion peers to keep in the pool (0 disables onion dialing).  Only
-   attempted when cl-tor-transport is loaded (P:TOR-AVAILABLE-P), so the core node
-   runs unchanged without the (optional) onion-service client.")
+   attempted when the node can reach Tor (P:TOR-AVAILABLE-P: a SOCKS5 proxy into Tor is
+   configured, or cl-consensus/tor is loaded), so the core node runs unchanged without it.")
 
 (defvar *onion-service-hook* nil
   "When set (by loading cl-consensus/tor), a function called by SERVE-NODE to publish
@@ -661,29 +662,32 @@
 
 (defun %onion-peer-p (pr) (onion:onion-valid-p (p:peer-host pr)))
 
-(defun %dial-onion-peers (want)
-  "Best-effort: dial up to WANT .onion peers from the directory that aren't already
-   live in the pool.  Onion dials are slow (descriptor fetch + introduce + rendezvous)
-   and flaky, so this is sequential with a generous per-dial timeout, and never signals.
-   CONNECT-PEER routes .onion hosts through cl-transport's :tor backend automatically."
+(defvar *onion-dial-timeout* 120
+  "Seconds an onion dial may take, connect and SOCKS5 handshake together (descriptor fetch +
+   introduce + rendezvous happen inside the proxy's CONNECT), and again for the version
+   handshake.")
+
+(defun %start-onion-dials (want)
+  "Start dialling .onion peers from the directory that are not already live in the pool --
+   up to twice WANT of them at once, since onion dials are slow and flaky -- and return the
+   DIAL-BATCH (NIL if there is nothing to dial).  A .onion peer goes through Tor
+   (P:PEER-PROXY): a net-layer dial like any other, so nothing waits; the peer manager steps
+   it (%PM-ONION-STEP)."
   (let* ((live (mapcar #'p:peer-host (remove-if-not #'%onion-peer-p (extra-peers))))
          (cands (remove-if (lambda (op) (member (car op) live :test #'string=))
-                           (onion:tordir-list)))
-         (got '()))
-    (dolist (op cands got)
-      (when (>= (length got) want) (return got))
-      (let ((pr (ignore-errors
-                  (p:connect-peer (car op) :port (cdr op)
-                                  :start-height (c:tip-height) :timeout 120))))
-        (when pr
-          (format t "~&[onion] connected ~a:~d~%" (car op) (cdr op)) (force-output)
-          (push pr got))))))
+                           (onion:tordir-list))))
+    (when cands
+      (d:start-dial-batch (subseq cands 0 (min (length cands) (* 2 want)))
+                          :start-height (c:tip-height) :timeout *onion-dial-timeout*
+                          :require-network nil))))
 
 (defstruct (pman (:constructor %make-pman))
   bootstrap target poll
   (next 0)                               ; GET-INTERNAL-REAL-TIME of the next top-up
   pool                                   ; the DIAL-POOL of a top-up in progress
   dns                                    ; the DNS seeding in progress (D:START-DNS-SEEDING)
+  onion                                  ; the .onion DIAL-BATCH in progress, and how many
+  (onion-want 0)                         ; of its peers to keep
   onion-sink
   (topups 0) (added 0))                  ; for tests and the curious
 
@@ -694,8 +698,8 @@
 (defun start-peer-manager (bootstrap &key (target 8) (poll 60) (dns t) (first-delay 3))
   "Maintain TARGET live discovered peers in *EXTRA-PEERS*, collect Tor v3 .onion
    addresses gossiped by peers into the persistent tor directory, and -- when the
-   onion-service client is loaded (cl-tor-transport) -- keep *ONION-TARGET* live
-   .onion peers dialed from it through cl-transport's :tor backend.  Bootstraps from
+   node can reach Tor (P:TOR-AVAILABLE-P) -- keep *ONION-TARGET* live .onion peers dialed
+   from it through Tor's SOCKS5 proxy (P:PEER-PROXY).  Bootstraps from
    BOOTSTRAP's getaddr + DNS (unless DNS is NIL), tops up in parallel every POLL seconds
    (the first after FIRST-DELAY, for the getaddr reply), and asks each new peer for
    addresses.  Best-effort: never signals.
@@ -724,8 +728,26 @@
   (nl:remove-owner-task 'peer-manager)
   (let ((m *peer-manager*))
     (setf *peer-manager* nil)
-    (when (and m (pman-pool m)) (d:dial-pool-stop (pman-pool m))))
+    (when (and m (pman-pool m)) (d:dial-pool-stop (pman-pool m)))
+    (when (and m (pman-onion m)) (d:dial-batch-abort (pman-onion m))))
   nil)
+
+(defun %pm-onion-step (m)
+  "Advance the .onion dials in flight; once all have resolved, keep up to ONION-WANT of
+   their peers in the pool."
+  (when (and (pman-onion m) (d:dial-batch-step (pman-onion m)))
+    (let* ((live (d:dial-batch-live (pman-onion m)))
+           (keep (subseq live 0 (min (length live) (pman-onion-want m)))))
+      (setf (pman-onion m) nil)
+      (mapc (lambda (pr) (ignore-errors (p:disconnect pr))) (nthcdr (length keep) live))
+      (when keep
+        (dolist (pr keep)
+          (format t "~&[onion] connected ~a:~d~%" (p:peer-host pr) (p:peer-port pr)))
+        (bt:with-lock-held (*extra-peers-lock*)
+          (setf *extra-peers* (append *extra-peers* keep)))
+        (format t "~&[onion] +~d .onion peer(s) in pool (dir ~d)~%"
+                (length keep) (onion:tordir-count))
+        (force-output)))))
 
 (defun %pm-topup-done (m)
   (let ((got (d:dial-pool-live (pman-pool m))))
@@ -754,6 +776,7 @@
             (when (and (plusp n) (null (pman-pool m))
                        (< (length (extra-peers)) (pman-target m)))
               (setf (pman-next m) (min (pman-next m) now))))))
+      (%pm-onion-step m)                  ; .onion dials in flight, if any
       (cond
         ((pman-pool m)                    ; a top-up in progress
          (when (d:dial-pool-step (pman-pool m))
@@ -766,17 +789,13 @@
              (setf (pman-pool m) (d:make-dial-pool need :start-height (c:tip-height)
                                                         :min-height (max 0 (- (c:tip-height) 6))))
              (when (d:dial-pool-step (pman-pool m)) (%pm-topup-done m))))
-         ;; dial .onion peers from the directory (needs cl-tor-transport's :tor backend).
-         ;; These dials are Tor circuits, not net-layer connections: they block, so one a tick.
-         (when (and (plusp *onion-target*) (p:tor-available-p))
+         ;; dial .onion peers from the directory, through Tor (P:TOR-AVAILABLE-P says
+         ;; whether this node has one): net-layer dials, started here and stepped above
+         (when (and (plusp *onion-target*) (p:tor-available-p) (null (pman-onion m)))
            (let ((oneed (- *onion-target* (count-if #'%onion-peer-p (extra-peers)))))
              (when (> oneed 0)
-               (let ((og (%dial-onion-peers 1)))
-                 (when og
-                   (bt:with-lock-held (*extra-peers-lock*)
-                     (setf *extra-peers* (append *extra-peers* og)))
-                   (format t "~&[onion] +~d .onion peer(s) in pool (dir ~d)~%"
-                           (length og) (onion:tordir-count)) (force-output))))))
+               (setf (pman-onion-want m) oneed
+                     (pman-onion m) (ignore-errors (%start-onion-dials oneed))))))
          ;; persist the onion directory each top-up
          (when *tor-dir-path*
            (ignore-errors (onion:save-tor-directory *tor-dir-path*))))))))

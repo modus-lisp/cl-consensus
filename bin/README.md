@@ -7,7 +7,7 @@ process. **Harness here is version-controlled; per-node config stays out of the 
 | File | Role |
 |---|---|
 | `serve-node.sh` | Respawn supervisor. Sets up dep discovery, sources config, restarts sbcl on exit. |
-| `serve-node.lisp` | The launcher sbcl loads: loads `cl-consensus` (+ the optional pure-CL Tor provider when `ONION*`/`PEER_TRANSPORT=tor`), then calls `serve-node` with every parameter taken from the environment. |
+| `serve-node.lisp` | The launcher sbcl loads: loads `cl-consensus` (+ the optional pure-CL Tor provider, cl-tor's in-process SOCKS5 proxy, when `ONION*`/`PEER_TRANSPORT=tor` and no `TOR_PROXY` names a tor daemon), then calls `serve-node` with every parameter taken from the environment. |
 | `node.env.example` | Template for the **config** half — copy, edit, and point `NODE_ENV` at it. |
 
 ## Run

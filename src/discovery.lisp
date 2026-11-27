@@ -13,9 +13,9 @@
 ;;;; another can reach it -- either inside a wait (CONNECT-PARALLEL, CONNECT-N-PARALLEL) or a
 ;;;; step at a time (the node's peer manager, an owner task).
 ;;;;
-;;;; Only :DIRECT dials work this way.  A dial over :TOR / :SOCKS5 (cl-transport's DIAL: a
-;;;; Lisp stream with its own reader thread) is still one thread per candidate
-;;;; (%CONNECT-PARALLEL-THREADED), which is SBCL's world: such a peer is thread-shaped anyway.
+;;;; Every transport dials this way.  Over :TOR or :SOCKS5 (and for a .onion candidate) the
+;;;; net thread connects to the SOCKS5 proxy and does the SOCKS5 handshake itself (P:PEER-PROXY
+;;;; says which proxy), so a Tor dial is in flight beside the others like a clearnet one.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-bsd-sockets))             ; libc resolver (usocket's hung here)
@@ -133,12 +133,6 @@
           when peer do (return peer)
           finally (return nil))))
 
-(defun %direct-p (host)
-  "Whether a dial of HOST goes over the net layer (plain TCP) rather than a stream transport."
-  (cond ((p:%onion-host-p host) nil)
-        ((eq p:*peer-transport* :direct) t)
-        (t (p::%private-host-p host))))
-
 ;;; --- a batch of dials in flight -------------------------------------------------------
 
 (defstruct dial
@@ -151,8 +145,10 @@
 
 (defun start-dial-batch (candidates &key (start-height 0) (timeout 6)
                                          (require-network t) (min-height 0))
-  "Start dialling every (host . port) in CANDIDATES (all :DIRECT) at once; return the
-   batch.  Nothing waits: DIAL-BATCH-STEP advances it."
+  "Start dialling every (host . port) in CANDIDATES at once, each over the transport
+   P:PEER-PROXY picks for it (*PEER-TRANSPORT*; .onion through Tor); return the batch.
+   Nothing waits: DIAL-BATCH-STEP advances it.  TIMEOUT bounds each connect (through a proxy:
+   the connect and the SOCKS5 handshake together) and, again, its version handshake."
   (let ((now (get-internal-real-time)))
     (%make-dial-batch
      :start-height start-height :timeout timeout
@@ -162,7 +158,8 @@
                                           :deadline (+ now (round (* (+ (* 2 timeout) 5)
                                                                      internal-time-units-per-second))))))
                         (handler-case
-                            (setf (dial-conn d) (nl:net-connect-start (car hp) (cdr hp) :timeout timeout))
+                            (setf (dial-conn d) (nl:net-connect-start (car hp) (cdr hp) :timeout timeout
+                                                                           :proxy (p:peer-proxy (car hp))))
                           (serious-condition () (setf (dial-state d) :failed)))
                         d))
                     candidates))))
@@ -220,49 +217,17 @@
   (dolist (d (dial-batch-dials b))
     (when (member (dial-state d) '(:connecting :handshaking)) (%dial-fail d))))
 
-(defun %connect-parallel-threaded (candidates &key (start-height 0) (timeout 6)
-                                                   (require-network t) (min-height 0))
-  "CONNECT-PARALLEL for stream transports (:TOR, :SOCKS5): one thread per candidate, each of
-   which dials and then BECOMES the peer's read loop (a stream belongs to its thread)."
-  (let* ((lock (bt:make-lock)) (live '())
-         (rlock (bt:make-lock)) (remaining (length candidates))
-         (all-resolved (bt:make-semaphore)))
-    (when (zerop remaining) (return-from %connect-parallel-threaded '()))
-    (mapc
-     (lambda (hp)
-       (bt:make-thread
-        (lambda ()
-          (let ((peer (handler-case
-                          (try-connect (car hp) (cdr hp) :start-height start-height
-                                       :timeout timeout :require-network require-network
-                                       :min-height min-height :defer-loop t)
-                        (serious-condition () nil))))
-            (when peer (bt:with-lock-held (lock) (push peer live)))
-            (bt:with-lock-held (rlock)
-              (when (zerop (decf remaining)) (bt:signal-semaphore all-resolved)))
-            (when peer (p:run-read-loop peer))))
-        :name (format nil "btc-dial ~a" (car hp))))
-     candidates)
-    (bt:wait-on-semaphore all-resolved :timeout (+ timeout 5))
-    (bt:with-lock-held (lock) (copy-list live))))
-
 (defun connect-parallel (candidates &key (start-height 0) (timeout 6)
                                          (require-network t) (min-height 0))
   "Dial every (host . port) in CANDIDATES concurrently and return the live peers (their
    read loops running).  Most gossiped addresses are dead, so serial dialing pays one
    TIMEOUT per dud; dialling them all at once collapses the batch into one timeout window.
    Waits, pumping the net layer (see DIAL-BATCH)."
-  (let* ((direct (remove-if-not (lambda (hp) (%direct-p (car hp))) candidates))
-         (other (remove-if (lambda (hp) (%direct-p (car hp))) candidates))
-         (b (start-dial-batch direct :start-height start-height :timeout timeout
-                                     :require-network require-network :min-height min-height))
-         (threaded (and other (%connect-parallel-threaded other :start-height start-height
-                                                                :timeout timeout
-                                                                :require-network require-network
-                                                                :min-height min-height))))
+  (let ((b (start-dial-batch candidates :start-height start-height :timeout timeout
+                                         :require-network require-network :min-height min-height)))
     (unless (nl:pump-until (lambda () (dial-batch-step b)) :timeout (+ (* 2 timeout) 10))
       (dial-batch-abort b))
-    (append (dial-batch-live b) threaded)))
+    (dial-batch-live b)))
 
 ;;; --- a pool: batches until N peers ------------------------------------------------------
 
@@ -288,8 +253,7 @@
   (setf (dial-pool-done pool) t))
 
 (defun dial-pool-step (pool)
-  "Advance POOL without waiting (unless a round needs a stream transport); T once it is
-   finished, and DIAL-POOL-LIVE is its peers."
+  "Advance POOL without waiting; T once it is finished, and DIAL-POOL-LIVE is its peers."
   (loop
     (when (dial-pool-done pool) (return t))
     (let ((cur (dial-pool-current pool)))
@@ -304,17 +268,8 @@
       (when (null cands) (%pool-finish pool) (return t))
       (incf (dial-pool-round pool))
       (incf (dial-pool-attempts pool) (length cands))
-      (let ((other (remove-if (lambda (hp) (%direct-p (car hp))) cands)))
-        (when other                      ; stream transports: the threaded dial (blocks)
-          (setf (dial-pool-live pool)
-                (append (dial-pool-live pool)
-                        (%connect-parallel-threaded other
-                                                    :start-height (dial-pool-start-height pool)
-                                                    :timeout (dial-pool-timeout pool)
-                                                    :require-network (dial-pool-require-network pool)
-                                                    :min-height (dial-pool-min-height pool))))))
       (setf (dial-pool-current pool)
-            (start-dial-batch (remove-if-not (lambda (hp) (%direct-p (car hp))) cands)
+            (start-dial-batch cands
                               :start-height (dial-pool-start-height pool)
                               :timeout (dial-pool-timeout pool)
                               :require-network (dial-pool-require-network pool)
