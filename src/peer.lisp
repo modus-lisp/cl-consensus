@@ -502,14 +502,14 @@
   p)
 
 (defun accept-netconn (conn on-ready &key (services *advertised-services*)
-                                          (start-height 0) (verbose nil))
+                                          (start-height 0) (verbose nil) host)
   "ACCEPT-PEER for an inbound net-layer connection CONN (see NETLOOP:NET-LISTEN), driven
    by input rather than by a blocking read: the thread that pumps may itself be the peer
    on the far end (a loopback dial in progress), so it must not wait here.  The INBOUND
    handshake runs as messages arrive; once both version and verack are in, ON-READY is
    called with the live peer and the connection switches to ordinary dispatch.  Returns
-   the peer (not yet live)."
-  (let* ((p (make-peer :host (nl:netconn-host conn) :port (nl:netconn-port conn)
+   the peer (not yet live).  HOST names the peer (default: the connection's remote address)."
+  (let* ((p (make-peer :host (or host (nl:netconn-host conn)) :port (nl:netconn-port conn)
                        :stream conn :closer (lambda () (nl:net-close conn))
                        :verbose verbose :connected-at (get-universal-time)))
          (got-version nil) (got-verack nil))

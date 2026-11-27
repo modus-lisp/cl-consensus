@@ -16,7 +16,7 @@
 
 (defpackage #:cl-consensus.tor-proxy
   (:use #:cl)
-  (:local-nicknames (#:tsocks #:cl-tor.socks) (#:bob #:bobbin)
+  (:local-nicknames (#:tsocks #:cl-tor.socks) (#:dsvc #:cl-tor.dirsvc) (#:bob #:bobbin)
                     (#:p #:cl-consensus.peer) (#:nl #:cl-consensus.netloop))
   (:export #:start-tor-proxy #:stop-tor-proxy #:tor-proxy-port))
 
@@ -26,13 +26,13 @@
 
 (defun tor-proxy-port () (third *proxy*))
 
-(defun %proxy-main (requests replies port-chan stop-chan max-connections)
+(defun %proxy-main (requests replies free port-chan stop-chan max-connections)
   "The proxy thread: cl-tor's accept loop on 127.0.0.1 at an ephemeral port, its directory
-   served by the owner (REQUESTS / REPLIES); the port goes back on PORT-CHAN; it stops at the
-   first message on STOP-CHAN."
+   served by the owner (REQUESTS / REPLIES, FREE slots); the port goes back on PORT-CHAN; it
+   stops at the first message on STOP-CHAN."
   (handler-case
       (tsocks:run-proxy :host "127.0.0.1" :port 0 :max-connections max-connections
-                        :directory (tsocks::%make-directory requests (coerce replies 'simple-vector))
+                        :directory (dsvc:%make-directory requests replies free)
                         :on-listening (lambda (port) (bob:channel-send port-chan port :timeout 5))
                         :stop-p (lambda () (nth-value 1 (bob:channel-try-receive stop-chan))))
     (serious-condition (e)
@@ -46,20 +46,21 @@
    the first circuit."
   (unless *proxy*
     (nl:start-net)                        ; this thread is the owner: it serves the directory
-    (let* ((dir (tsocks:make-directory :slots max-connections))
+    (let* ((dir (dsvc:make-directory :slots max-connections))
            (port-chan (bob:make-channel :capacity 4096))
            (stop-chan (bob:make-channel :capacity 4096))
            (th (sb-thread:make-thread
                 '%proxy-main :name "cl-tor socks"
-                :arguments (list (tsocks::socks-directory-requests dir)
-                                 (coerce (tsocks::socks-directory-replies dir) 'list)
+                :arguments (list (dsvc:directory-requests dir)
+                                 (coerce (dsvc:directory-replies dir) 'list)
+                                 (dsvc:directory-free dir)
                                  port-chan stop-chan max-connections))))
       (multiple-value-bind (port ok) (bob:channel-receive port-chan :timeout 30)
         (unless (and ok (integerp port))
           (ignore-errors (bob:channel-send stop-chan :stop :timeout 1))
           (error "cl-tor's SOCKS5 proxy did not start: ~a" (if ok port "no answer")))
-        (when preload (tsocks:load-directory))
-        (nl:add-owner-task 'tor-directory (lambda () (tsocks:serve-directory-requests dir))
+        (when preload (dsvc:load-directory))
+        (nl:add-owner-task 'tor-directory (lambda () (dsvc:serve-directory-requests dir))
                            :interval 0.05)
         (setf *proxy* (list th stop-chan port dir)))))
   (setf p:*tor-proxy* (cons "127.0.0.1" (third *proxy*))))
