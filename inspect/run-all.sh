@@ -25,6 +25,7 @@ GATES=(
   rpc-wallet-test       # wallet-backed JSON-RPC
   rpc-http-test         # the JSON-RPC HTTP server vs curl + Python http.client; control socket
   netloop-test          # the net thread + owner pump; RPC and control through the owner (serve-node)
+  discovery-test        # parallel dialing + the peer manager on the owner, vs fake peers on 127.0.0.1
   taproot-script-test   # BIP341 taproot script-path spends
   mempool-test          # policy + RBF + eviction + on-block + persistence
   blockstore-test       # append-only block store + torn-tail recovery

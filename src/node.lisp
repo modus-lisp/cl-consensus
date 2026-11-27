@@ -25,7 +25,8 @@
                     (#:nl #:cl-consensus.netloop)
                     (#:json #:json-simple) (#:bt #:bordeaux-threads))
   (:export #:start #:stop #:reload! #:*rpc-port* #:*rpc-host* #:start-rpc-server #:*control-port* #:rpc-call
-           #:serve-node #:*utxo* #:*mempool* #:*onion-service-hook* #:live-peers))
+           #:serve-node #:*utxo* #:*mempool* #:*onion-service-hook* #:live-peers
+           #:start-peer-manager #:stop-peer-manager #:*peer-manager* #:extra-peers))
 
 (in-package #:cl-consensus.node)
 
@@ -629,7 +630,6 @@
 
 (defvar *extra-peers* '()  "Discovered outbound peers (besides the primary follow peer).")
 (defvar *extra-peers-lock* (bt:make-lock "extra-peers"))
-(defvar *peer-manager-thread* nil)
 
 (defun extra-peers ()
   "Snapshot of the currently-live discovered peers (prunes dead ones)."
@@ -679,65 +679,107 @@
           (format t "~&[onion] connected ~a:~d~%" (car op) (cdr op)) (force-output)
           (push pr got))))))
 
-(defun peer-manager-loop (bootstrap &key (target 8) (poll 60))
+(defstruct (pman (:constructor %make-pman))
+  bootstrap target poll
+  (next 0)                               ; GET-INTERNAL-REAL-TIME of the next top-up
+  pool                                   ; the DIAL-POOL of a top-up in progress
+  dns                                    ; the DNS seeding in progress (D:START-DNS-SEEDING)
+  onion-sink
+  (topups 0) (added 0))                  ; for tests and the curious
+
+(defvar *peer-manager* nil "The running peer manager (a PMAN), or NIL.")
+
+(defun %pm-sink (hp) (am:addrman-add am:*addrman* (car hp) (cdr hp)))
+
+(defun start-peer-manager (bootstrap &key (target 8) (poll 60) (dns t) (first-delay 3))
   "Maintain TARGET live discovered peers in *EXTRA-PEERS*, collect Tor v3 .onion
-   addresses gossiped by peers into the persistent tor directory, and — when the
-   onion-service client is loaded (cl-tor-transport) — keep *ONION-TARGET* live
+   addresses gossiped by peers into the persistent tor directory, and -- when the
+   onion-service client is loaded (cl-tor-transport) -- keep *ONION-TARGET* live
    .onion peers dialed from it through cl-transport's :tor backend.  Bootstraps from
-   BOOTSTRAP's getaddr + DNS, tops up in parallel each POLL seconds, and asks each
-   new peer for addresses.  Best-effort: never signals."
-  (handler-case
-      (let ((onion-sink (lambda (op) (onion:tordir-add (car op) (cdr op)))))
-        ;; restore the onion directory from disk
-        (when *tor-dir-path*
-          (ignore-errors
-            (let ((n (onion:load-tor-directory *tor-dir-path*)))
-              (when (plusp n) (format t "~&[onion] restored ~d .onion peers~%" n) (force-output)))))
-        ;; one-time addrman seeding + onion collection from the local peer
-        (when (and bootstrap (p:peer-alive-p bootstrap))
-          (ignore-errors
-            (p:enable-discovery bootstrap
-              (lambda (hp) (am:addrman-add am:*addrman* (car hp) (cdr hp)))
-              onion-sink)
-            (p:pause-for 3)))
-        (ignore-errors (d:seed-from-dns am:*addrman*))
-        (loop
-          (handler-case
-              (let* ((have (length (extra-peers)))
-                     (need (- target have)))
-                (when (> need 0)
-                  (let ((got (d:connect-n-parallel need :start-height (c:tip-height)
-                                                   :min-height (max 0 (- (c:tip-height) 6)))))
-                    (when got
-                      ;; ask each new peer for addresses — public peers are where the
-                      ;; .onion gossip comes from (the local follow peer usually has none)
-                      (dolist (pr got)
-                        (ignore-errors
-                          (p:enable-discovery pr
-                            (lambda (hp) (am:addrman-add am:*addrman* (car hp) (cdr hp)))
-                            onion-sink)))
-                      (bt:with-lock-held (*extra-peers-lock*)
-                        (setf *extra-peers* (append *extra-peers* got)))
-                      (format t "~&[peers] +~d discovered (pool now ~d/~d); onion dir ~d~%"
-                              (length got) (length (extra-peers)) target (onion:tordir-count))
-                      (force-output))))
-                ;; dial .onion peers from the directory (needs cl-tor-transport's :tor backend)
-                (when (and (plusp *onion-target*) (p:tor-available-p))
-                  (let ((oneed (- *onion-target* (count-if #'%onion-peer-p (extra-peers)))))
-                    (when (> oneed 0)
-                      (let ((og (%dial-onion-peers oneed)))
-                        (when og
-                          (bt:with-lock-held (*extra-peers-lock*)
-                            (setf *extra-peers* (append *extra-peers* og)))
-                          (format t "~&[onion] +~d .onion peer(s) in pool (dir ~d)~%"
-                                  (length og) (onion:tordir-count)) (force-output)))))))
-            (serious-condition (e)
-              (format t "~&[peers] manager tick error: ~a~%" e) (force-output)))
-          ;; persist the onion directory each tick
-          (when *tor-dir-path*
-            (ignore-errors (onion:save-tor-directory *tor-dir-path*)))
-          (p:pause-for poll)))
-    (serious-condition () nil)))
+   BOOTSTRAP's getaddr + DNS (unless DNS is NIL), tops up in parallel every POLL seconds
+   (the first after FIRST-DELAY, for the getaddr reply), and asks each new peer for
+   addresses.  Best-effort: never signals.
+
+   It runs on the OWNER, as an owner task (NETLOOP:ADD-OWNER-TASK): a step at a time, never
+   waiting, while the owner pumps for whatever it is doing.  Call it on the owner; it
+   returns at once."
+  (stop-peer-manager)
+  (let ((m (%make-pman :bootstrap bootstrap :target target :poll poll
+                       :onion-sink (lambda (op) (onion:tordir-add (car op) (cdr op)))
+                       :next (+ (get-internal-real-time)
+                                (round (* first-delay internal-time-units-per-second))))))
+    (when *tor-dir-path*                  ; restore the onion directory from disk
+      (ignore-errors
+        (let ((n (onion:load-tor-directory *tor-dir-path*)))
+          (when (plusp n) (format t "~&[onion] restored ~d .onion peers~%" n) (force-output)))))
+    (when (and bootstrap (p:peer-alive-p bootstrap))   ; addrman seeding from the local peer
+      (ignore-errors (p:enable-discovery bootstrap #'%pm-sink (pman-onion-sink m))))
+    (when dns (setf (pman-dns m) (ignore-errors (d:start-dns-seeding))))
+    (setf *peer-manager* m)
+    (nl:add-owner-task 'peer-manager '%peer-manager-tick :interval 0.05)
+    m))
+
+(defun stop-peer-manager ()
+  "Stop the peer manager; the peers it made stay up."
+  (nl:remove-owner-task 'peer-manager)
+  (let ((m *peer-manager*))
+    (setf *peer-manager* nil)
+    (when (and m (pman-pool m)) (d:dial-pool-stop (pman-pool m))))
+  nil)
+
+(defun %pm-topup-done (m)
+  (let ((got (d:dial-pool-live (pman-pool m))))
+    (setf (pman-pool m) nil)
+    (when got
+      ;; ask each new peer for addresses -- public peers are where the .onion gossip comes
+      ;; from (the local follow peer usually has none)
+      (dolist (pr got)
+        (ignore-errors (p:enable-discovery pr #'%pm-sink (pman-onion-sink m))))
+      (bt:with-lock-held (*extra-peers-lock*)
+        (setf *extra-peers* (append *extra-peers* got)))
+      (incf (pman-added m) (length got))
+      (format t "~&[peers] +~d discovered (pool now ~d/~d); onion dir ~d~%"
+              (length got) (length (extra-peers)) (pman-target m) (onion:tordir-count))
+      (force-output))))
+
+(defun %peer-manager-tick ()
+  "One step of the peer manager (an owner task: must not wait)."
+  (let ((m *peer-manager*) (now (get-internal-real-time)))
+    (when m
+      ;; DNS answers, when they come: a top-up may use them at once
+      (when (pman-dns m)
+        (let ((n (d:finish-dns-seeding (pman-dns m))))
+          (when n
+            (setf (pman-dns m) nil)
+            (when (and (plusp n) (null (pman-pool m))
+                       (< (length (extra-peers)) (pman-target m)))
+              (setf (pman-next m) (min (pman-next m) now))))))
+      (cond
+        ((pman-pool m)                    ; a top-up in progress
+         (when (d:dial-pool-step (pman-pool m))
+           (%pm-topup-done m)))
+        ((>= now (pman-next m))           ; time for a top-up
+         (setf (pman-next m) (+ now (round (* (pman-poll m) internal-time-units-per-second))))
+         (incf (pman-topups m))
+         (let ((need (- (pman-target m) (length (extra-peers)))))
+           (when (> need 0)
+             (setf (pman-pool m) (d:make-dial-pool need :start-height (c:tip-height)
+                                                        :min-height (max 0 (- (c:tip-height) 6))))
+             (when (d:dial-pool-step (pman-pool m)) (%pm-topup-done m))))
+         ;; dial .onion peers from the directory (needs cl-tor-transport's :tor backend).
+         ;; These dials are Tor circuits, not net-layer connections: they block, so one a tick.
+         (when (and (plusp *onion-target*) (p:tor-available-p))
+           (let ((oneed (- *onion-target* (count-if #'%onion-peer-p (extra-peers)))))
+             (when (> oneed 0)
+               (let ((og (%dial-onion-peers 1)))
+                 (when og
+                   (bt:with-lock-held (*extra-peers-lock*)
+                     (setf *extra-peers* (append *extra-peers* og)))
+                   (format t "~&[onion] +~d .onion peer(s) in pool (dir ~d)~%"
+                           (length og) (onion:tordir-count)) (force-output))))))
+         ;; persist the onion directory each top-up
+         (when *tor-dir-path*
+           (ignore-errors (onion:save-tor-directory *tor-dir-path*))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Archival backfill: download every historical block into the block store so the
@@ -1008,10 +1050,9 @@
             (format t "~&[node] onion service enabled: ~a~%" addr) (force-output))))
       ;; keep a pool of diverse outbound peers alive alongside the primary follow
       ;; peer (peer diversity + failover); bootstraps from the primary's getaddr.
+      ;; It runs on this thread, as an owner task, while the follow loop pumps.
       (when (and (plusp discover) (first peers))
-        (setf *peer-manager-thread*
-              (bt:make-thread (lambda () (peer-manager-loop (first peers) :target discover))
-                              :name "btc-peer-manager")))
+        (start-peer-manager (first peers) :target discover))
       ;; archival backfill of all historical blocks (resumable — skips what's stored)
       (when archive
         (format t "~&[node] starting archival backfill (~d peers, verify)~%" archive-peers) (force-output)

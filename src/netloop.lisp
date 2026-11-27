@@ -45,18 +45,30 @@
 ;;;; NOT CALLED "PAUSE": modus compiles (pause ...) as its spin-wait intrinsic whatever
 ;;;; package the symbol is in, so a function named PAUSE is never called there.
 ;;;;
-;;;; KNOWN LIMIT: a CONNECT runs on the net thread and blocks it for as long as the connect
-;;;; takes (loopback and LAN: microseconds; a dead address: until :TIMEOUT).  modus's
-;;;; sb-bsd-sockets has no non-blocking connect.
+;;;; CONNECTS DO NOT BLOCK THE NET THREAD.  A :CONNECT starts a non-blocking connect and the
+;;;; socket waits, with its own deadline, among the others the net thread polls: many dials
+;;;; are in flight at once, and the answer (:CONNECTED or :ERROR) comes back as an event.
+;;;; NET-CONNECT-START returns at once with a NETCONN in state :CONNECTING; NET-CONNECT waits
+;;;; (pumping) for it.  Both Lisps: modus's sb-bsd-sockets has (SETF NON-BLOCKING-MODE),
+;;;; signals OPERATION-IN-PROGRESS for EINPROGRESS and has WAIT-UNTIL-FD-USABLE :OUTPUT.
+;;;; (A host NAME is still resolved on the net thread, blocking; peers are dialled by address.)
+;;;;
+;;;; OWNER TASKS.  Work that must run on the owner but on no schedule of its own -- the peer
+;;;; manager's top-up -- is an OWNER TASK (ADD-OWNER-TASK): a function the owner calls from
+;;;; PUMP every so often.  A task must not wait: it is called from inside whatever wait the
+;;;; owner is in (a handshake, a header sync), so it starts work and looks at its progress,
+;;;; and the pumping that follows does the rest.
 
 (defpackage #:cl-consensus.netloop
   (:use #:cl)
   (:local-nicknames (#:sock #:cl-transport.sockets) (#:bob #:bobbin))
   (:export #:start-net #:stop-net #:net-running-p
-           #:pause-for #:wait-until #:pump
+           #:pause-for #:wait-until #:pump-until #:pump
            #:netconn #:netconn-p #:netconn-id #:netconn-host #:netconn-port #:netconn-eof
            #:netconn-on-data #:conn-kick
-           #:net-listen #:net-unlisten #:net-connect #:net-close
+           #:netconn-state #:netconn-error
+           #:net-listen #:net-unlisten #:net-connect #:net-connect-start #:net-close
+           #:add-owner-task #:remove-owner-task #:owner-thread-p
            #:conn-write #:conn-read #:conn-available #:conn-peek-u32 #:conn-peek
            #:*conn-deadline* #:conn-timeout
            #:owner-call #:owner-call-error))
@@ -108,12 +120,45 @@
         (outq (make-hash-table))            ; id -> (offset-into-first vector ...): unsent output
         (queued (make-hash-table))          ; id -> bytes in OUTQ
         (closing (make-hash-table))         ; id -> socket the owner closed, output still queued
+        (connecting (make-hash-table))      ; id -> (sb-bsd-socket . deadline): connect in flight
         (next 1000000))                     ; ids for accepted connections
     ;; A WRITE NEVER WAITS.  This one thread is also the reader of every socket, the far end
     ;; of a loopback dial included: a blocking send to a peer that is not reading -- or one
     ;; whose reading is this thread -- would stop the whole net layer.  Output is queued per
     ;; connection and sent as the socket takes it.
-    (labels ((forget (id)
+    (labels ((connected (id sock)
+               ;; a connect has completed: SOCK becomes connection ID
+               (setf (sb-bsd-sockets:non-blocking-mode sock) nil)
+               (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay sock) t))
+               (let ((s (sock:tcp-socket-from sock)))
+                 (setf (gethash id conns) s (gethash s ids) id)
+                 (%emit out (list :connected id))))
+             (connect-failed (id sock why)
+               (ignore-errors (sb-bsd-sockets:socket-close sock))
+               (%emit out (list :error id why)))
+             (check-connecting ()
+               ;; resolve the connects in flight that have an answer, or are out of time.
+               ;; A socket becomes writable when its connect completes OR fails; only a
+               ;; connected one has a peer name.  T if any resolved.
+               (let ((now (get-internal-real-time)) (resolved '()))
+                 (maphash (lambda (id entry)
+                            (let ((sk (car entry)))
+                              (cond ((ignore-errors
+                                      (sb-sys:wait-until-fd-usable
+                                       (sb-bsd-sockets:socket-file-descriptor sk) :output 0))
+                                     (push id resolved)
+                                     (if (ignore-errors (sb-bsd-sockets:socket-peername sk) t)
+                                         (handler-case (connected id sk)
+                                           (serious-condition (e)
+                                             (connect-failed id sk (princ-to-string e))))
+                                         (connect-failed id sk "connection refused")))
+                                    ((> now (cdr entry))
+                                     (push id resolved)
+                                     (connect-failed id sk "connect timed out")))))
+                          connecting)
+                 (dolist (id resolved) (remhash id connecting))
+                 (and resolved t)))
+             (forget (id)
                (let ((s (or (gethash id conns) (gethash id listeners))))
                  (when s (remhash s ids))
                  (remhash id conns) (remhash id listeners) (remhash id rdone)
@@ -158,13 +203,24 @@
                       (serious-condition (e)
                         (%emit out (list :error id (princ-to-string e))))))
                    (:connect
-                    (handler-case
-                        (let ((s (sock:tcp-connect (third cmd) (fourth cmd)
-                                                   :timeout-secs (or (fifth cmd) 15))))
-                          (setf (gethash id conns) s (gethash s ids) id)
-                          (%emit out (list :connected id)))
-                      (serious-condition (e)
-                        (%emit out (list :error id (princ-to-string e))))))
+                    ;; start a non-blocking connect; CHECK-CONNECTING finishes it
+                    (let ((sk nil))
+                      (handler-case
+                          (let ((addr (sock:resolve-host (third cmd)))
+                                (deadline (+ (get-internal-real-time)
+                                             (round (* (or (fifth cmd) 15)
+                                                       internal-time-units-per-second)))))
+                            (setf sk (make-instance 'sb-bsd-sockets:inet-socket
+                                                    :type :stream :protocol :tcp))
+                            (setf (sb-bsd-sockets:non-blocking-mode sk) t)
+                            (if (handler-case (progn (sb-bsd-sockets:socket-connect sk addr (fourth cmd)) t)
+                                  (sb-bsd-sockets:operation-in-progress () nil))
+                                (connected id sk)
+                                (setf (gethash id connecting) (cons sk deadline))))
+                        (serious-condition (e)
+                          (if sk
+                              (connect-failed id sk (princ-to-string e))
+                              (%emit out (list :error id (princ-to-string e))))))))
                    (:send
                     (let ((s (gethash id conns)) (v (third cmd)))
                       (when (and s (plusp (length v)))
@@ -177,6 +233,10 @@
                                  (%emit out (list :eof id)))
                                 (t (flush id (sock:tcp-socket-sock s))))))))
                    (:close
+                    (let ((pend (gethash id connecting)))   ; a dial given up on
+                      (when pend
+                        (remhash id connecting)
+                        (ignore-errors (sb-bsd-sockets:socket-close (car pend)))))
                     (let ((s (forget id)))
                       (cond ((null s))
                             ((not (sock:tcp-socket-p s)) (sock:tcp-listener-close s))
@@ -186,6 +246,9 @@
                     (maphash (lambda (id s) (declare (ignore id)) (sock:tcp-close s :abort t)) conns)
                     (maphash (lambda (id s) (declare (ignore id)) (sock:tcp-close s :abort t)) closing)
                     (maphash (lambda (id l) (declare (ignore id)) (sock:tcp-listener-close l)) listeners)
+                    (maphash (lambda (id e) (declare (ignore id))
+                               (ignore-errors (sb-bsd-sockets:socket-close (car e))))
+                             connecting)
                     (return-from command nil)))
                  t))
              (poll ()
@@ -222,11 +285,16 @@
                 (unless ok (return))
                 (unless (command cmd) (return-from %net-thread-main nil))))
         (let ((busy (poll)))
+          (when (and (plusp (hash-table-count connecting)) (check-connecting))
+            (setf busy t))
           (when (plusp (hash-table-count outq)) (flush-all))
           (unless busy
             ;; idle: wait for a command, but not long, so the sockets are looked at (and the
             ;; queued output tried) again
-            (multiple-value-bind (cmd ok) (bob:channel-receive in :timeout 0.002)
+            ;; (shorter while connects are in flight: a loopback or LAN connect completes in
+            ;; microseconds, and its dialler is waiting for the answer)
+            (multiple-value-bind (cmd ok)
+                (bob:channel-receive in :timeout (if (plusp (hash-table-count connecting)) 0.0002 0.002))
               (when (and ok (not (command cmd)))
                 (return-from %net-thread-main nil)))))))))
 
@@ -245,6 +313,8 @@
 (defvar *to-net* nil "CHAN: commands to the net thread.")
 (defvar *from-net* nil "CHAN: events from the net thread, and :CALLs from foreign threads.")
 (defvar *net-thread* nil)
+(defvar *owner-thread* nil "The thread that started the net layer: the one OWNER TASKS run on.")
+(defvar *owner-tasks* '() "OTASKs, run from PUMP on the owner thread.")
 (defvar *call-free* nil "CHAN holding the numbers of the OWNER-CALL slots not in use.")
 (defvar *call-replies* nil "Vector of CHANs: OWNER-CALL slot -> its reply channel.")
 (defvar *next-id* 0)
@@ -260,6 +330,8 @@
 
 (defstruct netconn
   id host port
+  (state :open)                          ; :connecting (NET-CONNECT-START) -> :open | :failed
+  (error nil)                            ; why it is :failed
   (buf (make-array 4096 :element-type '(unsigned-byte 8)))
   (start 0) (end 0)
   (inbox '())                            ; arrived octet vectors, newest first (under *LOCK*)
@@ -287,6 +359,7 @@
                 *from-net* (bob:make-channel :capacity +chan-bytes+ :name "p2p events")
                 *call-free* free *call-replies* replies)))
       (bob:channel-drain *to-net*)
+      (setf *owner-thread* sb-thread:*current-thread*)
       (setf *net-thread* (sb-thread:make-thread #'%net-thread-main :name "cl-consensus net"
                                                                   :arguments (list *to-net* *from-net*)))
       (multiple-value-bind (ev ok) (bob:channel-receive *from-net* :timeout 30)
@@ -303,7 +376,11 @@
       (ignore-errors (sb-thread:join-thread th :timeout 10 :default nil))
       (bob:channel-drain *from-net*)
       (%locked
-        (maphash (lambda (id c) (declare (ignore id)) (setf (netconn-eof c) t)) *conns*)
+        (maphash (lambda (id c) (declare (ignore id))
+                   (setf (netconn-eof c) t)
+                   (when (eq (netconn-state c) :connecting)
+                     (setf (netconn-state c) :failed (netconn-error c) "the net layer stopped")))
+                 *conns*)
         (clrhash *conns*) (clrhash *listeners*) (clrhash *replies*) (setf *pending* '()))))
   t)
 
@@ -388,6 +465,17 @@
 (defun %deliver (ev)
   "File one event (with *RX-LOCK* held)."
   (case (first ev)
+    (:connected
+     (%locked (let ((c (gethash (second ev) *conns*)))
+                (when (and c (eq (netconn-state c) :connecting))
+                  (setf (netconn-state c) :open)))))
+    (:error
+     (%locked (let ((c (gethash (second ev) *conns*)))
+                (if (and c (eq (netconn-state c) :connecting))
+                    (setf (netconn-state c) :failed (netconn-error c) (third ev)
+                          (netconn-eof c) t)
+                    (setf (gethash (second ev) *replies*) ev)))
+              (remhash (second ev) *conns*)))
     (:data (%locked (let ((c (gethash (second ev) *conns*)))
                       (when c (push (third ev) (netconn-inbox c)) (%mark-pending c)))))
     (:eof (%locked (let ((c (gethash (second ev) *conns*)))
@@ -427,6 +515,7 @@
                 (unless c (return))
                 (setf any t)
                 (%run-on-data c)))
+        (when (and *owner-tasks* (owner-thread-p)) (%run-owner-tasks))
         (when (and (not received) (not any) (plusp timeout))
           (sleep (min timeout 0.002)))     ; another thread is taking the events
         any)))
@@ -447,6 +536,17 @@
             (when (or v (> (get-internal-real-time) deadline)) (return v)))
           (pause-for step))))
 
+(defun pump-until (predicate &key (timeout 5) (slice 0.05))
+  "Pump until PREDICATE is true -- looked at after every delivery, so it returns as soon as
+   the input that makes it true has been handled -- or TIMEOUT seconds pass; its last value.
+   (WAIT-UNTIL pauses a whole STEP between tries.)"
+  (let ((deadline (+ (get-internal-real-time) (* timeout internal-time-units-per-second))))
+    (loop (let ((v (funcall predicate)))
+            (when v (return v))
+            (let ((left (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)))
+              (when (<= left 0) (return (funcall predicate)))
+              (pump (min left slice)))))))
+
 (defun net-listen (host port on-accept)
   "Listen on HOST:PORT (0 = any free port); call ON-ACCEPT with each new NETCONN, on the
    thread that pumps.  Returns (values port-bound listener-id)."
@@ -461,16 +561,63 @@
   (%locked (remhash listener-id *listeners*))
   (when *net-thread* (bob:channel-send *to-net* (list :close listener-id))))
 
-(defun net-connect (host port &key (timeout 15))
-  "A connected NETCONN to HOST:PORT."
+(defun net-connect-start (host port &key (timeout 15))
+  "Start connecting to HOST:PORT and return at once: a NETCONN in state :CONNECTING, which
+   becomes :OPEN or :FAILED (NETCONN-ERROR says why; after TIMEOUT seconds at the latest)
+   as the owner pumps.  Writes before it is open are queued by nobody: wait for :OPEN.
+   NET-CLOSE gives the dial up."
   (let* ((id (%locked (incf *next-id*)))
-         (c (make-netconn :id id :host host :port port)))
+         (c (make-netconn :id id :host host :port port :state :connecting)))
     (%locked (setf (gethash id *conns*) c))   ; before the reply: data may follow it
-    (let ((r (%request (list :connect id host port timeout) :timeout (+ timeout 5))))
-      (when (eq (first r) :error)
-        (%locked (remhash id *conns*))
-        (error "connect to ~a:~d failed: ~a" host port (third r))))
+    (%send-command (list :connect id host port timeout))
     c))
+
+(defun net-connect (host port &key (timeout 15))
+  "A connected NETCONN to HOST:PORT (pumping until it is), or an error."
+  (let ((c (net-connect-start host port :timeout timeout)))
+    ;; the net thread answers by TIMEOUT; the slack covers a slow channel
+    (pump-until (lambda () (not (eq (netconn-state c) :connecting))) :timeout (+ timeout 5))
+    (case (netconn-state c)
+      (:open c)
+      (:failed (error "connect to ~a:~d failed: ~a" host port (netconn-error c)))
+      (t (net-close c) (error "connect to ~a:~d failed: the net thread did not answer" host port)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Owner tasks
+;;; ---------------------------------------------------------------------------
+
+(defstruct otask name fn interval (next 0) (running nil))
+
+(defun owner-thread-p ()
+  "True on the thread that owns the net layer (the one that started it)."
+  (eq sb-thread:*current-thread* *owner-thread*))
+
+(defun add-owner-task (name fn &key (interval 0.05))
+  "Call FN (no arguments) on the owner thread every INTERVAL seconds, from PUMP -- so while
+   the owner waits for anything.  FN must not wait (see OWNER TASKS above); it is not called
+   again while it runs, and an error in it is reported, not raised.  NAME (an EQUAL key)
+   replaces a task of that name.  Call it on the owner."
+  (remove-owner-task name)
+  (setf *owner-tasks*
+        (append *owner-tasks*
+                (list (make-otask :name name :fn fn
+                                  :interval (round (* interval internal-time-units-per-second))))))
+  name)
+
+(defun remove-owner-task (name)
+  (setf *owner-tasks* (remove name *owner-tasks* :key #'otask-name :test #'equal))
+  nil)
+
+(defun %run-owner-tasks ()
+  (let ((now (get-internal-real-time)))
+    (dolist (tk *owner-tasks*)
+      (when (and (not (otask-running tk)) (>= now (otask-next tk)))
+        (setf (otask-running tk) t (otask-next tk) (+ now (otask-interval tk)))
+        (unwind-protect
+             (handler-case (funcall (otask-fn tk))
+               (serious-condition (e)
+                 (format t "~&[net] owner task ~a: ~a~%" (otask-name tk) e) (force-output)))
+          (setf (otask-running tk) nil))))))
 
 (defun conn-write (c bytes)
   "Send BYTES on C.  Allowed after EOF has been read: a half-closed peer may still be

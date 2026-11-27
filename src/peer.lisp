@@ -9,10 +9,10 @@
 ;;;; A DIRECT peer (plain TCP, inbound or outbound) is a connection of the net layer
 ;;;; (netloop.lisp), on SBCL and on modus alike: it has no thread of its own.  Its input
 ;;;; is delivered, and its handlers run, on the thread that pumps the net layer -- every
-;;;; wait for a peer is a PAUSE-FOR, WAIT-UNTIL or AWAIT-SEMAPHORE, which pump.  The
-;;;; outbound handshake reads (pumping) until it is done; the inbound one runs as its
-;;;; messages arrive (ACCEPT-NETCONN), so a node that dials itself on one thread cannot
-;;;; deadlock.
+;;;; wait for a peer is a PAUSE-FOR, WAIT-UNTIL or AWAIT-SEMAPHORE, which pump.  Both
+;;;; handshakes run as their messages arrive -- outbound START-OUTBOUND-HANDSHAKE (which
+;;;; CONNECT-PEER waits for, pumping), inbound ACCEPT-NETCONN -- so a node that dials itself
+;;;; on one thread cannot deadlock, and a discovery batch handshakes every dial at once.
 ;;;;
 ;;;; A peer over another transport (:tor, :socks5: a Lisp stream from cl-transport's
 ;;;; DIAL, or an onion service's rendezvous stream) keeps a reader thread, as before: its
@@ -29,7 +29,8 @@
    #:peer #:peer-addr #:peer-version #:peer-subver #:peer-height
    #:peer-services #:peer-alive-p #:peer-connected-at #:peer-prefers-headers #:peer-wants-addrv2
    #:pause-for #:wait-until #:await-semaphore #:accept-netconn
-   #:connect-peer #:start-read-loop #:run-read-loop #:accept-peer #:accept-peer-stream #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
+   #:connect-peer #:start-outbound-handshake #:handshake-status #:peer-handshake-error
+   #:start-read-loop #:run-read-loop #:accept-peer #:accept-peer-stream #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
    #:send-getaddr #:parse-addr-payload #:parse-addrv2-payload #:enable-discovery
    #:build-addrv2-message #:onion-addrv2-entry #:announce-address
    #:tor-available-p #:%onion-host-p
@@ -64,7 +65,9 @@
   (connected-at 0)
   (prefers-headers nil)   ; peer sent BIP130 "sendheaders" -> announce blocks via headers
   (wants-addrv2 nil)      ; peer sent BIP155 "sendaddrv2" -> ok to send it addrv2
-  (verbose nil))
+  (verbose nil)
+  ;; the outbound handshake of a net-layer peer (START-OUTBOUND-HANDSHAKE)
+  (hs :done) (hs-error nil) (hs-deadline nil))
 
 (defun peer-addr (p) (format nil "~a:~d" (peer-host p) (peer-port p)))
 (defun peer-alive-p (p) (peer-alive p))
@@ -344,6 +347,17 @@
   (cond ((%onion-host-p host) (setf transport :tor))        ; .onion requires the onion client
         ((and (not (eq transport :direct)) (%private-host-p host))
          (setf transport :direct)))       ; LAN/loopback peers can't route through Tor
+  (when (eq transport :direct)
+    ;; a net-layer connection: the handshake runs as input arrives (START-OUTBOUND-HANDSHAKE),
+    ;; and this waits for it, pumping
+    (let* ((c (nl:net-connect host port :timeout timeout))
+           (p (start-outbound-handshake c :start-height start-height :verbose verbose
+                                          :timeout timeout)))
+      (nl:pump-until (lambda () (not (eq (handshake-status p) :pending))) :timeout (+ timeout 1))
+      (unless (eq (handshake-status p) :done)
+        (%handshake-failed p "handshake timed out")
+        (error "~a" (or (peer-hs-error p) "handshake failed")))
+      (return-from connect-peer (if defer-loop p (start-read-loop p)))))
   (multiple-value-bind (stream closer)
       (if (eq transport :direct)
           (let ((c (nl:net-connect host port :timeout timeout)))
@@ -360,7 +374,7 @@
              ;; stream), so bound the whole handshake here — otherwise a peer that
              ;; opens the stream but never sends `version` parks this call forever,
              ;; which on a :tor failover dial could wedge the UTXO-writer follow loop.
-             ;; A net-layer read is bounded by *CONN-DEADLINE* instead of a timer.
+             ;; (A :direct peer never gets here: see START-OUTBOUND-HANDSHAKE above.)
              (flet ((handshake ()
                (send p "version" (build-version-payload :start-height start-height))
                (let ((got-version nil) (got-verack nil))
@@ -382,17 +396,73 @@
                        ((string= command "wtxidrelay") nil)
                        ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
                        (t nil)))))))
-               (if (nl:netconn-p stream)
-                   (let ((nl:*conn-deadline* (+ (get-internal-real-time)
-                                                (* timeout internal-time-units-per-second))))
-                     (handshake))
-                   (sb-ext:with-timeout timeout (handshake))))
+               (sb-ext:with-timeout timeout (handshake)))
              (setf ok t))
         ;; on handshake failure/timeout, tear the connection down (don't leak a Tor
         ;; circuit or socket); the condition then propagates to the caller.
         (unless ok (ignore-errors (funcall closer))))
       ;; --- go async (unless the caller defers the loop to its own thread) ---
       (if defer-loop p (start-read-loop p)))))
+
+(defun peer-handshake-error (p) (peer-hs-error p))
+
+(defun %handshake-failed (p why)
+  (when (eq (peer-hs p) :pending)
+    (setf (peer-hs p) :failed (peer-hs-error p) why (peer-alive p) nil)
+    (ignore-errors (funcall (peer-closer p)))))
+
+(defun start-outbound-handshake (conn &key (start-height 0) (verbose nil) (timeout 15))
+  "Begin the OUTBOUND version/verack handshake on CONN, an open net-layer connection, and
+   return its PEER at once.  The handshake runs as messages arrive (whoever pumps runs it),
+   so many can be in flight together; HANDSHAKE-STATUS says how it stands -- :PENDING,
+   :DONE, or :FAILED (PEER-HANDSHAKE-ERROR says why) -- and fails it once TIMEOUT seconds
+   have passed.  A :DONE peer has no read loop yet: START-READ-LOOP."
+  (let* ((p (make-peer :host (nl:netconn-host conn) :port (nl:netconn-port conn)
+                       :stream conn :closer (lambda () (nl:net-close conn))
+                       :verbose verbose :connected-at (get-universal-time)
+                       :hs :pending
+                       :hs-deadline (+ (get-internal-real-time)
+                                       (round (* timeout internal-time-units-per-second)))))
+         (got-version nil) (got-verack nil))
+    (setf (nl:netconn-on-data conn)
+          (lambda (c)
+            (handler-case
+                (progn
+                  (loop while (and (eq (peer-hs p) :pending) (not (and got-version got-verack))
+                                   (%frame-ready-p c))
+                        do (multiple-value-bind (command payload) (read-message p)
+                             (peer-log p "<- ~a (~d bytes)" command (length payload))
+                             (cond
+                               ((string= command "version")
+                                (multiple-value-bind (v s sv h) (parse-version-payload payload)
+                                  (setf (peer-version p) v (peer-services p) s
+                                        (peer-subver p) sv (peer-height p) h))
+                                (setf got-version t)
+                                ;; BIP155: we understand addrv2 (must precede verack); then ack
+                                (send p "sendaddrv2" #())
+                                (send p "verack" #()))
+                               ((string= command "verack") (setf got-verack t))
+                               ((string= command "sendaddrv2") (setf (peer-wants-addrv2 p) t))
+                               (t nil))))      ; wtxidrelay and the like
+                  (cond ((and got-version got-verack (eq (peer-hs p) :pending))
+                         ;; what follows waits in the buffer for START-READ-LOOP
+                         (setf (nl:netconn-on-data c) nil
+                               (peer-hs p) :done))
+                        ((and (nl:netconn-eof c) (not (%frame-ready-p c)))
+                         (%handshake-failed p (format nil "peer ~a closed during handshake"
+                                                      (peer-addr p))))))
+              (serious-condition (e) (%handshake-failed p (princ-to-string e))))))
+    (send p "version" (build-version-payload :start-height start-height))
+    (nl:conn-kick conn)
+    p))
+
+(defun handshake-status (p)
+  ":PENDING, :DONE or :FAILED: how P's outbound handshake stands (past its deadline,
+   a pending one fails now)."
+  (when (and (eq (peer-hs p) :pending) (peer-hs-deadline p)
+             (> (get-internal-real-time) (peer-hs-deadline p)))
+    (%handshake-failed p (format nil "handshake with ~a timed out" (peer-addr p))))
+  (peer-hs p))
 
 (defun %inbound-addr (socket)
   "Best-effort dotted IP of an accepted SOCKET's remote end (for logging)."
