@@ -33,7 +33,7 @@
    #:peer-services #:peer-alive-p #:peer-connected-at #:peer-prefers-headers #:peer-wants-addrv2
    #:pause-for #:wait-until #:await-semaphore #:accept-netconn
    #:connect-peer #:start-outbound-handshake #:handshake-status #:peer-handshake-error
-   #:start-read-loop #:run-read-loop #:accept-peer #:accept-peer-stream #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
+   #:start-read-loop #:run-read-loop #:accept-peer #:disconnect #:send #:on #:peer-log #:peer-host #:peer-port
    #:send-getaddr #:parse-addr-payload #:parse-addrv2-payload #:enable-discovery
    #:build-addrv2-message #:onion-addrv2-entry #:announce-address
    #:tor-available-p #:%onion-host-p #:peer-proxy #:*tor-proxy* #:*tor-proxy-hook* #:*tor-isolate*
@@ -552,18 +552,6 @@
         (bt:make-thread (lambda () (read-loop p))
                         :name (format nil "btc-inbound ~a" (peer-addr p))))
   p)
-
-(defun accept-peer-stream (stream &key (host "onion") (port 0) closer
-                                       (services *advertised-services*)
-                                       (start-height 0) (verbose nil))
-  "Like ACCEPT-PEER but over an already-open binary STREAM (an inbound Tor rendezvous
-   stream) rather than a TCP socket.  CLOSER tears the connection down on disconnect.
-   Call from a long-lived thread: the peer read-loop it spawns dies if its creating
-   thread exits (the onion bridge calls it from cl-tor's persistent intro thread)."
-  (let ((p (make-peer :host host :port port :stream stream :closer closer :verbose verbose
-                      :connected-at (get-universal-time))))
-    (%inbound-handshake p services start-height)
-    (%start-inbound-loop p)))
 
 (defun disconnect (p)
   (setf (peer-alive p) nil)
