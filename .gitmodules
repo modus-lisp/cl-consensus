@@ -19,3 +19,6 @@
 [submodule "deps/natrium"]
 	path = deps/natrium
 	url = https://github.com/modus-lisp/natrium.git
+[submodule "deps/bobbin"]
+	path = deps/bobbin
+	url = https://github.com/modus-lisp/bobbin.git
