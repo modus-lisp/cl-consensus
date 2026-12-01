@@ -19,7 +19,7 @@
   (pushnew (uiop:pathname-parent-directory-pathname
             (uiop:pathname-directory-pathname (or *load-truename* *compile-file-truename*)))
            asdf:*central-registry* :test #'equal)
-  (ql:quickload '(:cffi :json-simple) :silent t)
+  (mapc #'require '(:cffi :json-simple))
   (asdf:load-system "cl-consensus")
   (load (merge-pathnames "vectors.lisp" (or *load-truename* *compile-file-truename*))))
 

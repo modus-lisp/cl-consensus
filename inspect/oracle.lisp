@@ -12,7 +12,7 @@
   (require :asdf)
   (pushnew (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname (or *load-truename* *compile-file-truename*)))
            asdf:*central-registry* :test #'equal)
-  (ql:quickload '(:dexador :json-simple) :silent t)
+  (mapc #'require '(:dexador :json-simple))
   (asdf:load-system "cl-consensus"))
 
 (defpackage #:btc-oracle
