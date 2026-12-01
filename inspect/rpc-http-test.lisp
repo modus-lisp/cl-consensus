@@ -1,17 +1,10 @@
 ;;;; inspect/rpc-http-test.lisp — the JSON-RPC server over real HTTP, against clients
 ;;;; that are not ours (curl, Python's http.client), plus the control socket.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/rpc-http-test.lisp --eval '(rpc-http-test:run)'
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (rpc-http-test:run)
 ;;;;
 ;;;; 127.0.0.1 and ephemeral ports only; STOP is checked to leave nothing listening.
-(require :asdf)
-;; (modus's ASDF has no INITIALIZE-SOURCE-REGISTRY: there the caller sets up the registry)
-(let ((init (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF")))
-  (when (and init (fboundp init))
-    (funcall init (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-                    `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
 (defpackage :rpc-http-test
   (:use :cl)
   (:local-nicknames (:node :cl-consensus.node) (:sock :cl-transport.sockets))

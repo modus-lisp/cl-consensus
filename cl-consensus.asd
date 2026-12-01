@@ -48,7 +48,44 @@
      (:file "slip39")      ; SLIP-0039 Shamir backup: split/recover a seed as word mnemonics
      (:file "wallet-store")   ; persist/restore a wallet (seed + tracked coins)
      (:file "rpc-wallet")     ; wallet-backed JSON-RPC (getnewaddress/sendtoaddress/...)
-     (:file "taproot-script")))))  ; BIP341 taproot script-path spend construction
+     (:file "taproot-script")  ; BIP341 taproot script-path spend construction
+     (:file "cli"))))          ; the cl-consensus command (bin/cl-consensus): MAIN returns an exit code
+  :in-order-to ((test-op (test-op "cl-consensus/test"))))
+
+;;; The offline gates: no network, no Bitcoin Core (127.0.0.1 only).  bin/test runs them.
+;;; Each inspect/<gate>.lisp defines (<gate>:run), true on success; inspect/gates.lisp runs
+;;; them all and SIGNALS AN ERROR on a failure, since test-op ignores what PERFORM returns.
+;;; The differential gates against Core (inspect/regression.sh, core-diff, oracle, ...) need
+;;; a peer or Core's vectors and stay out of here.
+(defsystem "cl-consensus/test"
+  :description "cl-consensus's offline gate suite."
+  :depends-on ("cl-consensus" "sb-posix")
+  :components
+  ((:module "inspect"
+    :serial t
+    :components ((:file "bip39-test")
+                 (:file "slip39-test")
+                 (:file "slip39-vectors")   ; sets slip39-test::*vectors*
+                 (:file "wallet-test")
+                 (:file "wallet-store-test")
+                 (:file "rpc-wallet-test")
+                 (:file "rpc-http-test")
+                 (:file "netloop-test")
+                 (:file "discovery-test")
+                 (:file "socks-test")
+                 (:file "taproot-script-test")
+                 (:file "mempool-test")
+                 (:file "blockstore-test")
+                 (:file "signet-test")
+                 (:file "serve-test")
+                 (:file "relay-test")
+                 (:file "tx-relay-test")
+                 (:file "reorg-equiv")
+                 (:file "regtest-test")
+                 (:file "fuzz-test")
+                 (:file "cli-test")         ; bin/cl-consensus's arguments, in the image
+                 (:file "gates"))))         ; runs every gate above
+  :perform (test-op (o c) (uiop:symbol-call '#:cl-consensus.gates '#:run)))
 
 ;;; Optional: Tor in this process.  Loading this pulls in cl-tor (via cl-tor-transport):
 ;;; :tor dials -- and .onion ones, which the peer manager then makes from its directory --

@@ -16,7 +16,7 @@
 ;;;; it does not pull the network/RPC stack and is safe to run offline alongside a
 ;;;; live IBD.  Writes pagetree stores only under /tmp; reads chainstate.dat only.
 ;;;;
-;;;; Run:  sbcl --non-interactive --load inspect/pagetree-utxo-oracle.lisp
+;;;; Run:  $LISP --non-interactive --load inspect/pagetree-utxo-oracle.lisp
 
 (require :asdf)
 (asdf:load-system "natrium")

@@ -12,7 +12,7 @@
 ;;;;   (fuzz-mutate) mutations of the real corpus.
 ;;;;
 ;;;; Build first: inspect/build-libkernel.sh    Then:
-;;;;   sbcl --load inspect/core-diff.lisp --eval '(core-diff:ci)'
+;;;;   $LISP --load inspect/core-diff.lisp --eval '(core-diff:ci)'
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :asdf)

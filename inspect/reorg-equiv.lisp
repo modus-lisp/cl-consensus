@@ -17,15 +17,8 @@
 ;;;; connect of branch B from the fork, and (2) a B->A reorg-back round-trip restores
 ;;;; branch A's set (disconnect-block is exactly reversible).
 ;;;;
-;;;;   sbcl --load inspect/reorg-equiv.lisp --eval '(reorg-equiv:run)'
-(require :asdf)
-(require :sb-posix)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (reorg-equiv:run)
 (defpackage :reorg-equiv
   (:use :cl)
   (:local-nicknames (:c :cl-consensus.chain) (:v :cl-consensus.validate)

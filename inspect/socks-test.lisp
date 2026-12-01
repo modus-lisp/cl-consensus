@@ -1,7 +1,8 @@
 ;;;; inspect/socks-test.lisp — outbound peers through a SOCKS5 proxy (:socks5, :tor, .onion),
 ;;;; dialled by the net thread, against a FAKE proxy and FAKE bitcoin peers on 127.0.0.1.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/socks-test.lisp --eval '(socks-test:run)'
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (socks-test:run)
 ;;;;
 ;;;; The same file, unchanged, on SBCL and on modus.  Nothing here reaches Tor or the Bitcoin
 ;;;; network: the "proxy" is a listener of this process's own net layer, on 127.0.0.1 and an
@@ -25,13 +26,6 @@
 ;;;;   4. the peer manager's onion top-up: started and stepped from an owner task without the
 ;;;;      owner ever waiting on it (the gaps between its pumps stay short), and it keeps the
 ;;;;      live onion peer.
-(require :asdf)
-(let ((init (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF")))
-  (when (and init (fboundp init))
-    (funcall init (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-                    `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
 (defpackage :socks-test
   (:use :cl)
   (:local-nicknames (:nl :cl-consensus.netloop) (:node :cl-consensus.node)

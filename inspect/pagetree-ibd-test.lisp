@@ -23,7 +23,7 @@
 ;;;; is read-only-loaded).
 ;;;;
 ;;;; Run:
-;;;;   sbcl --dynamic-space-size 16384 --non-interactive \
+;;;;   $LISP --dynamic-space-size 16384 --non-interactive \
 ;;;;        --load inspect/pagetree-ibd-test.lisp [--eval '(pt-ibd:main :to 150000)']
 
 (require :asdf)

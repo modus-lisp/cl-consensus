@@ -3,7 +3,7 @@
 ;;;; Persistent inspector: cross-check our node's state against the real mainnet
 ;;;; a local bitcoind via its JSON-RPC (the ground-truth oracle).
 ;;;;
-;;;;   sbcl --load shared/bitcoind/inspect/oracle.lisp
+;;;;   $LISP --load shared/bitcoind/inspect/oracle.lisp
 ;;;;   (in-package :btc-oracle) (check-headers) (check-tip)
 ;;;;
 ;;;; Auth uses the node's cookie file (BITCOIN_COOKIE, default ~/.bitcoin/.cookie).

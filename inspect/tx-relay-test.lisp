@@ -9,14 +9,8 @@
 ;;;;     once the parent arrives (out-of-order relay)
 ;;;; Fully offline (127.0.0.1).
 ;;;;
-;;;;   sbcl --load inspect/tx-relay-test.lisp --eval '(tx-relay-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (tx-relay-test:run)
 (defpackage :tx-relay-test
   (:use :cl)
   (:local-nicknames (:c :cl-consensus.chain) (:p :cl-consensus.peer) (:w :cl-consensus.wire)

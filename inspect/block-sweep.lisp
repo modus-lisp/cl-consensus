@@ -5,7 +5,7 @@
 ;;;; self-contained — no UTXO set, no RPC race).  Real mainnet blocks are valid,
 ;;;; so every such input MUST verify; any failure is a real regression.
 ;;;;
-;;;;   sbcl --load shared/bitcoind/inspect/block-sweep.lisp \
+;;;;   $LISP --load shared/bitcoind/inspect/block-sweep.lisp \
 ;;;;        --eval '(btc-sweep:run 900000)'      ; exits nonzero on any failure
 
 (eval-when (:compile-toplevel :load-toplevel :execute)

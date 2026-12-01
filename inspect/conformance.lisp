@@ -14,7 +14,7 @@
 ;;;; compiled to bytes in Lisp by btc-vectors (inspect/vectors.lisp), no external
 ;;;; tooling:
 ;;;;
-;;;;   sbcl --load inspect/conformance.lisp \
+;;;;   $LISP --load inspect/conformance.lisp \
 ;;;;        --eval '(btc-conf:run "inspect/vectors/script_tests.json")'
 
 (eval-when (:compile-toplevel :load-toplevel :execute)

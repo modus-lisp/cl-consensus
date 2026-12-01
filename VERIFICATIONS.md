@@ -183,7 +183,7 @@ End-to-end results from running the engine (**MILESTONE** unless noted):
 ## 6. Self-contained gates — the offline suite (**GATE**)
 
 Beyond the vs-Core consensus differential, the node/wallet/relay layers each have a
-self-contained, offline gate (no Core, no network). `inspect/run-all.sh` runs them
+self-contained, offline gate (no Core, no network). `bin/test` runs them
 all and exits non-zero on any failure.
 
 | Gate | Checks |
@@ -227,20 +227,20 @@ spend that verifies would verify under Core.
 
 ```sh
 # The full offline gate suite (wallet, mempool, serve/relay, reorg, regtest, …):
-inspect/run-all.sh
+bin/test
 
 # Standing differential-vs-Core gates (conformance + block sweep + compiled-Core FFI):
 inspect/regression.sh
 
 # Just the static conformance suite:
-sbcl --load inspect/conformance.lisp --eval '(btc-conf:ci "inspect/vectors/script_tests.json")'
+$LISP --load inspect/conformance.lisp --eval '(btc-conf:ci "inspect/vectors/script_tests.json")'
 
 # The compiled-libbitcoinkernel differential (build the shim first):
 inspect/build-libkernel.sh
-sbcl --load inspect/core-diff.lisp --eval '(core-diff:ci)'
+$LISP --load inspect/core-diff.lisp --eval '(core-diff:ci)'
 
 # Cross-check header hashes against a live Core node (needs RPC cookie):
-sbcl --load inspect/oracle.lisp --eval '(btc-oracle:check-headers)'
+$LISP --load inspect/oracle.lisp --eval '(btc-oracle:check-headers)'
 ```
 
 The compiled-Core differential needs `libbitcoinkernel` v29.1 built locally

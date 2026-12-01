@@ -10,7 +10,7 @@
 ;;;;
 ;;;; Fuzz mode mutates a valid tx and asserts BOTH we and Core reject it.
 ;;;;
-;;;;   sbcl --load shared/bitcoind/inspect/difftest.lisp \
+;;;;   $LISP --load shared/bitcoind/inspect/difftest.lisp \
 ;;;;        --eval '(in-package :btc-diff)' --eval '(diff-mempool :limit 80)' \
 ;;;;        --eval '(fuzz :rounds 40)'
 

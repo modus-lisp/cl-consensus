@@ -31,7 +31,7 @@ mkdir -p "$NODE_DATA"
 echo "[serve-node-sup] starting @ $(date '+%F %H:%M:%S') (heap ${SBCL_HEAP_MB}MB)" | tee -a "$SUPERVISOR_LOG"
 for attempt in $(seq 1 1000); do
   echo "[serve-node-sup] attempt $attempt @ $(date '+%F %H:%M:%S')" | tee -a "$SUPERVISOR_LOG"
-  sbcl --dynamic-space-size "$SBCL_HEAP_MB" --non-interactive --load "$HERE/bin/serve-node.lisp" >> "$SERVE_LOG" 2>&1
+  "${LISP:-sbcl}" --dynamic-space-size "$SBCL_HEAP_MB" --non-interactive --load "$HERE/bin/serve-node.lisp" >> "$SERVE_LOG" 2>&1
   echo "[serve-node-sup] exit; restart in ${RESTART_DELAY}s @ $(date '+%F %H:%M:%S')" | tee -a "$SUPERVISOR_LOG"
   sleep "$RESTART_DELAY"
 done

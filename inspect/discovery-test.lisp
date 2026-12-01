@@ -1,7 +1,8 @@
 ;;;; inspect/discovery-test.lisp — peer discovery and the peer manager, with no threads of
 ;;;; their own, against FAKE bitcoin peers on 127.0.0.1.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/discovery-test.lisp --eval '(discovery-test:run)'
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (discovery-test:run)
 ;;;;
 ;;;; The same file, unchanged, on SBCL and on modus.  Every fake peer is a listener of this
 ;;;; process's own net layer (one net thread; this thread, the owner, runs their handlers as
@@ -21,13 +22,6 @@
 ;;;;   3. the PEER MANAGER, an owner task: bootstraps from a peer's getaddr reply, tops the
 ;;;;      pool up to its target while this thread does nothing but pump, and tops it up
 ;;;;      again when a peer dies.  DNS is stubbed out (no test resolves a name).
-(require :asdf)
-(let ((init (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF")))
-  (when (and init (fboundp init))
-    (funcall init (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-                    `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
 (defpackage :discovery-test
   (:use :cl)
   (:local-nicknames (:nl :cl-consensus.netloop) (:node :cl-consensus.node)

@@ -6,18 +6,8 @@
 ;;;;     encode->decode round-trips across sizes/thresholds/ext, wrong-passphrase divergence.
 ;;;;   * wallet bridge: BIP39 seed phrase -> shares -> phrase -> same wallet address.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/slip39-test.lisp --eval '(slip39-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(let* ((here (or *load-truename* *default-pathname-defaults*))
-       (root (make-pathname :directory (butlast (pathname-directory here))
-                            :name nil :type nil :defaults here)))
-  (pushnew (truename root) asdf:*central-registry* :test #'equal))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (slip39-test:run)
 (defpackage :slip39-test
   (:use :cl)
   (:local-nicknames (:sh :cl-consensus.shamir) (:sl :cl-consensus.slip39)
@@ -26,9 +16,9 @@
   (:export #:run))
 (in-package :slip39-test)
 
-;; the 45 official vectors, vendored beside this file
-(load (merge-pathnames "slip39-vectors.lisp"
-                       (or *load-truename* *default-pathname-defaults*)))
+;; the 45 official vectors, vendored beside this file: inspect/slip39-vectors.lisp, the
+;; next file in cl-consensus/test, sets this.
+(defvar *vectors*)
 
 (defparameter *ok* t)
 (defun okk (name) (format t "  ok   ~a~%" name))

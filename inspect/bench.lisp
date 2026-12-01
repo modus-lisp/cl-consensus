@@ -3,7 +3,7 @@
 ;;;; Micro-benchmark the consensus hot paths to test the assumption that pure-Lisp
 ;;;; crypto is the IBD bottleneck, and to estimate IBD throughput.
 ;;;;
-;;;;   sbcl --load inspect/bench.lisp --eval '(btc-bench:run)'
+;;;;   $LISP --load inspect/bench.lisp --eval '(btc-bench:run)'
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :asdf)

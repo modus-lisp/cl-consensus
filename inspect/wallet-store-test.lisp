@@ -4,20 +4,8 @@
 ;;;; back, and assert the restored wallet's balance, coin count, and receive-address(0) all
 ;;;; match the original.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/wallet-store-test.lisp --eval '(wallet-store-test:run)'
-(require :asdf)
-;; Derive THIS worktree's repo root portably: the test file lives at <root>/inspect/, so the
-;; root is the parent of its directory.  We build the wallet-store under test (whichever
-;; worktree we're loaded from) rather than the canonical checked-in tree.
-(let ((root (make-pathname :directory (butlast (pathname-directory *load-truename*))
-                           :name nil :type nil)))
-  (pushnew root asdf:*central-registry* :test #'equal))
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (wallet-store-test:run)
 (defpackage :wallet-store-test
   (:use :cl)
   (:local-nicknames (:w :cl-consensus.wire) (:wal :cl-consensus.wallet)
@@ -88,5 +76,4 @@
                       (error () t))))
         (check "missing passphrase signals error" raised t))))
   (format t "~&wallet-store-test: ~a~%" (if *ok* "OK — save/load round-trips balance+coins+address" "FAILED"))
-  (unless *ok* (sb-ext:exit :code 1))
   *ok*)

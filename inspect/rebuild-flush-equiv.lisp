@@ -8,7 +8,7 @@
 ;;;; Exercises overflow scripts, overwrites, within-window add+spend cancellation,
 ;;;; deletes of committed coins, and multiple consecutive rebuilds.
 ;;;;
-;;;;   sbcl --load inspect/rebuild-flush-equiv.lisp --eval '(rfe:run)'
+;;;;   $LISP --load inspect/rebuild-flush-equiv.lisp --eval '(rfe:run)'
 (require :asdf)
 (require :sb-posix)
 ;; Sibling repos, found relative to this file so the workspace can live anywhere.

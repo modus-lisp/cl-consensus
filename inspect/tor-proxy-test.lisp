@@ -3,7 +3,7 @@
 ;;;; network), so no CONNECT is sent -- only the SOCKS5 greeting, which the proxy's connection
 ;;;; thread answers before it asks the directory for anything.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/tor-proxy-test.lisp --eval '(tor-proxy-test:run)'
+;;;;   $LISP --non-interactive --load inspect/tor-proxy-test.lisp --eval '(tor-proxy-test:run)'
 ;;;;
 ;;;; Checked: loading cl-consensus/tor makes Tor available (PEER:*TOR-PROXY-HOOK*); the first
 ;;;; :TOR route asks the hook, which starts the proxy on 127.0.0.1 at an ephemeral port and

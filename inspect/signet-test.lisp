@@ -12,14 +12,8 @@
 ;;;; Runs offline against blocks captured from the private signet devnet at
 ;;;; /mnt/lisp/signet (see vectors/signet-blocks.txt); no node required.
 ;;;;
-;;;;   sbcl --load inspect/signet-test.lisp --eval '(signet-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (signet-test:run)
 (defpackage #:signet-test
   (:use #:cl)
   (:local-nicknames (#:w #:cl-consensus.wire) (#:blk #:cl-consensus.block)
@@ -29,8 +23,7 @@
 (in-package #:signet-test)
 
 (defparameter *vectors*
-  (merge-pathnames "vectors/signet-blocks.txt"
-                   (make-pathname :name nil :type nil :defaults *load-truename*)))
+  (asdf:system-relative-pathname "cl-consensus" "inspect/vectors/signet-blocks.txt"))
 
 (defvar *checks* 0)
 (defvar *fails* 0)

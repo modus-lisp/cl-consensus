@@ -81,12 +81,13 @@ src/
   wallet wallet-store     HD wallet (addresses/balance/spend) + (encrypted) persistence
   rpc-wallet taproot-script  wallet JSON-RPC; taproot script-path construction
 inspect/
-  run-all.sh            ONE command: the full OFFLINE gate suite (no Core/network)
+  gates.lisp            the full OFFLINE gate suite (no Core/network); bin/test runs it
   regression.sh         differential vs Core: fetch vectors, conformance + block sweep
   conformance / core-diff / oracle / difftest   the vs-Core harnesses (need a peer/FFI)
   *-test.lisp           the offline gates (wallet, mempool, regtest, reorg, serve, …)
 VERIFICATIONS.md        the full correctness-validation inventory
-bin/cl-consensus.lisp   run the daemon
+bin/cl-consensus        run the daemon
+bin/test                run the offline gate suite
 ```
 
 ## Dependencies
@@ -108,8 +109,8 @@ Point ASDF at the tree (or symlink the systems into `~/quicklisp/local-projects/
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$PWD\") :inherit-configuration)"
 ```
 
-`inspect/run-all.sh` sets this up automatically and also works with a side-by-side
-sibling checkout of the two repos.
+`bin/test` and `bin/cl-consensus` find the companion repos as side-by-side sibling
+checkouts in the parent directory (the workspace layout, and CI's).
 
 ## Quick start
 
@@ -120,8 +121,13 @@ sibling checkout of the two repos.
 Run the full offline gate suite (wallet, mempool, regtest, reorg, serve/relay, …):
 
 ```sh
-inspect/run-all.sh
+bin/test                 # about 30 s; exits 0 only if every gate passed
 ```
+
+It needs no network and no Bitcoin Core (127.0.0.1 only; `rpc-http-test` also uses
+`curl` and `python3` as clients). `$LISP` picks the Lisp (default `sbcl`). In an image,
+`(asdf:test-system "cl-consensus")` does the same, and one gate runs alone with
+`(asdf:load-system "cl-consensus/test")` then e.g. `(mempool-test:run)`.
 
 Make a wallet and an address (REPL):
 
@@ -144,8 +150,26 @@ keeps its chainstate under `~/.cl-consensus/`. A mainnet UTXO is large, so give 
 a big heap:
 
 ```sh
-CL_CONSENSUS_PEER=127.0.0.1 sbcl --dynamic-space-size 81920 --load bin/cl-consensus.lisp
+CL_CONSENSUS_PEER=127.0.0.1 $LISP --dynamic-space-size 81920 --script bin/cl-consensus
 ```
+
+`bin/cl-consensus --help` prints its usage:
+
+```
+usage: cl-consensus [-h | --help]
+
+Run the cl-consensus full node: sync from a peer and validate each block to the tip,
+serve headers and blocks and relay to inbound peers, with JSON-RPC on :8432 and a
+control socket on :4008.  Runs until interrupted (Ctrl-C saves the mempool).
+
+environment:
+  CL_CONSENSUS_PEER   the peer to sync from (default: 127.0.0.1, a local bitcoind)
+  BITCOIND_DATADIR    where to read headers from a bitcoind datadir, if set
+  LISP                the Lisp bin/cl-consensus runs on (default: sbcl)
+```
+
+For a long-lived, self-respawning deployment see [bin/README.md](bin/README.md)
+(`bin/serve-node.sh`).
 
 (Pure-Lisp validation makes a from-scratch IBD slow; point it at a peer you trust
 and let it follow the tip. For an RPC server over a static chainstate without full
@@ -162,7 +186,7 @@ For the **hardcore** gate — diffing against Core's *actual compiled code* — 
 
 ```sh
 inspect/build-libkernel.sh                          # checks out v29.1, builds libbitcoinkernel + core_shim.so
-sbcl --load inspect/core-diff.lisp \
+$LISP --load inspect/core-diff.lisp \
      --eval '(in-package :core-diff)' \
      --eval '(vectors)' --eval '(fuzz-mutate 200000)'
 ```

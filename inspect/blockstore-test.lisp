@@ -5,15 +5,8 @@
 ;;;; torn-tail recovery (a partial trailing append is truncated, earlier records
 ;;;; survive).  Fully offline; uses a temp file under /tmp.
 ;;;;
-;;;;   sbcl --load inspect/blockstore-test.lisp --eval '(blockstore-test:run)'
-(require :asdf)
-(require :sb-posix)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (blockstore-test:run)
 (defpackage :blockstore-test
   (:use :cl)
   (:local-nicknames (:bs :cl-consensus.blockstore) (:w :cl-consensus.wire))

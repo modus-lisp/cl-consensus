@@ -6,15 +6,8 @@
 ;;;; genesis-only locator, and assert a valid 'headers' response comes back matching
 ;;;; our chain.  Fully offline (127.0.0.1).
 ;;;;
-;;;;   sbcl --load inspect/serve-test.lisp --eval '(serve-test:run)'
-(require :asdf)
-(require :sb-posix)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (serve-test:run)
 (defpackage :serve-test
   (:use :cl)
   (:local-nicknames (:c :cl-consensus.chain) (:p :cl-consensus.peer)

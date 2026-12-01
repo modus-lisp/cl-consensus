@@ -3,14 +3,8 @@
 ;;;; Gate for the wallet foundation (Phase 1): Base58Check + bech32/bech32m address
 ;;;; encodings and BIP32 HD derivation, checked against authoritative vectors.
 ;;;;
-;;;;   sbcl --load inspect/wallet-test.lisp --eval '(wallet-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (wallet-test:run)
 (defpackage :wallet-test
   (:use :cl)
   (:local-nicknames (:enc :cl-consensus.encoding) (:b32 :cl-consensus.bip32)

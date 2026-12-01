@@ -4,20 +4,8 @@
 ;;;; 512-bit seed (PBKDF2-HMAC-SHA512, 2048 iters).  Checked against the official
 ;;;; Trezor BIP39 test vectors (passphrase "TREZOR").
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/bip39-test.lisp --eval '(bip39-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-;; This worktree's repo root (the checkout these edits live in), discovered at load
-;; time so the gate tests the code right here rather than another checkout.
-(let* ((here (or *load-truename* *default-pathname-defaults*))
-       (root (make-pathname :directory (butlast (pathname-directory here))
-                            :name nil :type nil :defaults here)))
-  (pushnew (truename root) asdf:*central-registry* :test #'equal))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (bip39-test:run)
 (defpackage :bip39-test
   (:use :cl)
   (:local-nicknames (:b39 :cl-consensus.bip39) (:w :cl-consensus.wire)

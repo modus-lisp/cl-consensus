@@ -17,7 +17,7 @@
 ;;;; sort 14s + build 6.3min, and the result is digest-identical to the udb.
 ;;;;
 ;;;; Load and run:
-;;;;   sbcl --dynamic-space-size 100000 --load inspect/migrate-udb-to-pagetree.lisp \
+;;;;   $LISP --dynamic-space-size 100000 --load inspect/migrate-udb-to-pagetree.lisp \
 ;;;;        --eval '(cl-consensus.migrate:migrate :udb "/path/chainstate.udb"
 ;;;;                                              :pt "/path/out.pt")'
 ;;;;   ;; optional gold-standard check (slow — hashes every coin twice):

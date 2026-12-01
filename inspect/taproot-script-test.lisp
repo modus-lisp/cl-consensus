@@ -8,18 +8,8 @@
 ;;;; synthetic prevout carrying that spk and asserts it VERIFIES under our
 ;;;; Core-differential-tested interpreter.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/taproot-script-test.lisp \
-;;;;        --eval '(taproot-script-test:run)'
-(require :asdf)
-;; NB: register THIS worktree's repo root (run pwd), not the canonical checkout.
-(pushnew (truename (merge-pathnames "../" (directory-namestring *load-pathname*)))
-         asdf:*central-registry* :test #'equal)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (taproot-script-test:run)
 (defpackage :taproot-script-test
   (:use :cl)
   (:local-nicknames (:w :cl-consensus.wire) (:tx :cl-consensus.tx)

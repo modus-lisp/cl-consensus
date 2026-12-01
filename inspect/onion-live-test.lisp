@@ -2,7 +2,7 @@
 ;;;; it, against the LIVE Tor network (not in run-all; needs the network).  The same file on
 ;;;; SBCL and on modus:
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/onion-live-test.lisp --eval '(onion-live-test:run)'
+;;;;   $LISP --non-interactive --load inspect/onion-live-test.lisp --eval '(onion-live-test:run)'
 ;;;;
 ;;;; Our own node only: no Bitcoin peer is dialled.  One node process plays both ends:
 ;;;;   1. START-ONION-SERVICE on the owner: two intro points up and the descriptor published

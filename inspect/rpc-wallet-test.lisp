@@ -7,17 +7,8 @@
 ;;;; assert the results — including that sendtoaddress lands a tx in the node's
 ;;;; mempool.  Fully offline.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/rpc-wallet-test.lisp --eval '(rpc-wallet-test:run)'
-(require :asdf)
-;; THIS worktree's repo root (NOT the canonical cl-consensus checkout), so we
-;; load the code under test, plus the sibling deps.
-(pushnew (truename #p"./") asdf:*central-registry* :test #'equal)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (rpc-wallet-test:run)
 (defpackage :rpc-wallet-test
   (:use :cl)
   (:local-nicknames (:node :cl-consensus.node) (:rw :cl-consensus.rpc-wallet)
@@ -115,5 +106,4 @@
   (format t "~&rpc-wallet-test: ~a~%"
           (if *ok* "OK — getbalance/getnewaddress/listunspent/sendtoaddress/getwalletinfo"
               "FAILED"))
-  (unless *ok* (sb-ext:exit :code 1))
   *ok*)

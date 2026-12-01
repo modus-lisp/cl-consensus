@@ -15,7 +15,7 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/onion-inbound.XXXXXX")
 export HOME="$work/home"; mkdir -p "$HOME"          # cl-tor's guard set is per run
 portfile="$work/ports"
-sbcl --script "$fake" "$portfile" 3600 > "$work/fake.log" 2>&1 &
+"${LISP:-sbcl}" --script "$fake" "$portfile" 3600 > "$work/fake.log" 2>&1 &
 fpid=$!
 for i in $(seq 1 600); do [ -s "$portfile" ] && break; sleep 0.2; done
 if [ ! -s "$portfile" ]; then echo "the fake network did not start"; cat "$work/fake.log"; kill $fpid; exit 2; fi
@@ -25,7 +25,7 @@ cat > "$work/run.lisp" <<LISP
 (sb-ext:exit :code (if (funcall (find-symbol "RUN" "ONION-INBOUND-TEST")) 0 1) :abort t)
 LISP
 if [ "$who" = modus ]; then "${MODUS:-modus}" --script "$work/run.lisp"; rc=$?
-else sbcl --script "$work/run.lisp"; rc=$?; fi
+else "${LISP:-sbcl}" --script "$work/run.lisp"; rc=$?; fi
 rm -f "$portfile"; wait $fpid
 [ -n "${KEEP_FAKE_LOG:-}" ] && cat "$work/fake.log"
 rm -rf "$work"

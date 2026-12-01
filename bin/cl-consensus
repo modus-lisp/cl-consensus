@@ -1,0 +1,20 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/cl-consensus — run the full node.  `bin/cl-consensus --help'.
+;;;;
+;;;; The first line is for sh: it runs this file with $LISP (default sbcl).  To Lisp it is
+;;;; a string and a comment, so the file is also plain Lisp: LOAD it in a running image.
+;;;; A mainnet UTXO set needs a big heap: `$LISP --dynamic-space-size 81920 --script
+;;;; bin/cl-consensus'.
+
+(require :asdf)
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  ;; the repo's parent: the workspace, or CI's checkout directory with the siblings
+  (asdf:initialize-source-registry
+   `(:source-registry (:tree ,(uiop:pathname-parent-directory-pathname repo))
+                      (:exclude "vendor" "deps" ".claude" ".git") :inherit-configuration)))
+(handler-bind ((warning #'muffle-warning))
+  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-consensus")))
+
+(uiop:quit (uiop:symbol-call '#:cl-consensus.cli '#:main (uiop:command-line-arguments)))

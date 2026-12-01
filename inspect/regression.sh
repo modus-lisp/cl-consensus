@@ -19,7 +19,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."                  # repo root (inspect/ is at the top)
 VDIR=inspect/vectors
-SBCL="sbcl --dynamic-space-size 4096 --non-interactive"
+SBCL="${LISP:-sbcl} --dynamic-space-size 4096 --non-interactive"
 MIN_AGREE=${MIN_AGREE:-0.99}
 SWEEP_HEIGHT=${SWEEP_HEIGHT:-900000}
 

@@ -1,7 +1,8 @@
 ;;;; inspect/netloop-test.lisp — the net layer (src/netloop.lisp) and what SERVE-NODE builds on
 ;;;; it: one net thread owns the sockets, the owner thread runs everything else as it pumps.
 ;;;;
-;;;;   sbcl --non-interactive --load inspect/netloop-test.lisp --eval '(netloop-test:run)'
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (netloop-test:run)
 ;;;;
 ;;;; The same file, unchanged, on SBCL and on modus: the net layer is one design on both.
 ;;;;   1. a 24 MB round trip through an echo server, both ends on one owner thread (a write is
@@ -19,13 +20,6 @@
 ;;;; Every thread here is started on a NAMED function with :ARGUMENTS, and what crosses between
 ;;;; threads goes through CL-TRANSPORT.CHAN -- the shape modus requires, used on SBCL too.
 ;;;; 127.0.0.1 and ephemeral ports only.
-(require :asdf)
-(let ((init (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF")))
-  (when (and init (fboundp init))
-    (funcall init (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-                    `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
 (defpackage :netloop-test
   (:use :cl)
   (:local-nicknames (:nl :cl-consensus.netloop) (:node :cl-consensus.node)

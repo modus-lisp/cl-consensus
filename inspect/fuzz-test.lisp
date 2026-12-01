@@ -11,21 +11,8 @@
 ;;;; Plus round-trip props (parse∘serialize == identity) on valid inputs, and targeted
 ;;;; huge-length-prefix probes that must be rejected, not allocated.
 ;;;;
-;;;;   sbcl --load inspect/fuzz-test.lisp --eval '(fuzz-test:run)'
-(require :asdf)
-(require :sb-posix)
-(let* ((here (or *load-truename* *compile-file-truename*))
-       (root (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname here))))
-  ;; Find the deps whether they're siblings (dev) or submodules under deps/ (clone);
-  ;; only push paths that EXIST (truename errors on a missing dir).
-  (dolist (p (list root
-                   (merge-pathnames "../secp256k1-fast/" root) (merge-pathnames "../pagetree/" root)
-                   (merge-pathnames "../natrium/" root)
-                   (merge-pathnames "deps/secp256k1-fast/" root) (merge-pathnames "deps/pagetree/" root)
-                   (merge-pathnames "deps/natrium/" root)))
-    (when (probe-file p) (pushnew (truename p) asdf:*central-registry* :test #'equal))))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (fuzz-test:run)
 (defpackage :fuzz-test
   (:use :cl)
   (:local-nicknames (:w :cl-consensus.wire) (:c :cl-consensus.chain) (:tx :cl-consensus.tx)
@@ -35,7 +22,7 @@
 
 ;; Iterations per parser default to 3000 (a fast, deterministic regression gate);
 ;; override for a deeper soak via FUZZ_ITERS, and FUZZ_SEED for a fresh random run:
-;;   FUZZ_ITERS=200000 FUZZ_SEED=$RANDOM sbcl --load inspect/fuzz-test.lisp --eval '(fuzz-test:run)'
+;;   FUZZ_ITERS=200000 FUZZ_SEED=$RANDOM bin/test
 (defparameter *iters*
   (let ((e (sb-ext:posix-getenv "FUZZ_ITERS"))) (if e (parse-integer e) 3000)))
 (defparameter *seed*

@@ -5,14 +5,8 @@
 ;;;; eviction (cheapest leaf, CPFP-aware), and expiry.  Uses OP_TRUE (anyone-can-spend)
 ;;;; coins so we exercise policy without signing.  Fully offline.
 ;;;;
-;;;;   sbcl --load inspect/mempool-test.lisp --eval '(mempool-test:run)'
-(require :asdf)
-;; Sibling repos, found relative to this file so the workspace can live anywhere.
-(asdf:initialize-source-registry
- (let ((here (make-pathname :name nil :type nil :defaults *load-truename*)))
-   `(:source-registry (:tree ,(merge-pathnames "../../" here)) :inherit-configuration)))
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-consensus"))
-
+;;;;   bin/test runs this gate with the others.  Alone, in an image:
+;;;;     (asdf:load-system "cl-consensus/test") (mempool-test:run)
 (defpackage :mempool-test
   (:use :cl)
   (:local-nicknames (:mp :cl-consensus.mempool) (:tx :cl-consensus.tx)
