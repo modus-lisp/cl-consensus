@@ -59,7 +59,7 @@
 ;;; a peer or Core's vectors and stay out of here.
 (defsystem "cl-consensus/test"
   :description "cl-consensus's offline gate suite."
-  :depends-on ("cl-consensus" "sb-posix")
+  :depends-on ("cl-consensus" "cl-consensus/ots" "sb-posix")
   :components
   ((:module "inspect"
     :serial t
@@ -83,9 +83,20 @@
                  (:file "reorg-equiv")
                  (:file "regtest-test")
                  (:file "fuzz-test")
+                 (:file "ots-test")         ; OpenTimestamps proofs (vs the reference client)
                  (:file "cli-test")         ; bin/cl-consensus's arguments, in the image
                  (:file "gates"))))         ; runs every gate above
   :perform (test-op (o c) (uiop:symbol-call '#:cl-consensus.gates '#:run)))
+
+;;; OpenTimestamps: read, write, create, upgrade and verify .ots proofs, the Bitcoin
+;;; attestations checked against the node's own header chain.  Its own system because
+;;; stamping and upgrading talk to calendars over HTTPS (seal), which the node does not
+;;; otherwise need.  `bin/ots' is the command.
+(defsystem "cl-consensus/ots"
+  :description "OpenTimestamps proofs: parse and write .ots files, stamp with calendars,
+                upgrade pending attestations, verify against the node's header chain."
+  :depends-on ("cl-consensus" "natrium" "seal/http")
+  :components ((:module "src" :serial t :components ((:file "ots") (:file "ots-cli")))))
 
 ;;; Optional: Tor in this process.  Loading this pulls in cl-tor (via cl-tor-transport):
 ;;; :tor dials -- and .onion ones, which the peer manager then makes from its directory --

@@ -28,6 +28,7 @@
     "REORG-EQUIV"           ; reorg == fresh winning branch
     "REGTEST-TEST"          ; real-mined: genesis + mine->send->confirm + reorg
     "FUZZ-TEST"             ; adversarial fuzzing of the untrusted-input parsers
+    "OTS-TEST"              ; OpenTimestamps proofs (vs the reference client's examples)
     "CL-CONSENSUS.CLI-TEST")) ; bin/cl-consensus's arguments
 
 (defun run-gate (name)
