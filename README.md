@@ -80,6 +80,7 @@ src/
   encoding bip32 bip39    base58check/bech32(m), HD derivation, mnemonics
   wallet wallet-store     HD wallet (addresses/balance/spend) + (encrypted) persistence
   rpc-wallet taproot-script  wallet JSON-RPC; taproot script-path construction
+  ots ots-cli             OpenTimestamps proofs (system cl-consensus/ots)
 inspect/
   gates.lisp            the full OFFLINE gate suite (no Core/network); bin/test runs it
   regression.sh         differential vs Core: fetch vectors, conformance + block sweep
@@ -87,6 +88,7 @@ inspect/
   *-test.lisp           the offline gates (wallet, mempool, regtest, reorg, serve, …)
 VERIFICATIONS.md        the full correctness-validation inventory
 bin/cl-consensus        run the daemon
+bin/ots                 OpenTimestamps: stamp, upgrade, verify, info
 bin/test                run the offline gate suite
 ```
 
@@ -200,6 +202,23 @@ through both Core and us, flagging any divergence with a reproducer. (0 so far.)
 The live tools (`oracle.lisp`, `difftest.lisp`) expect a reachable Bitcoin Core
 node for P2P (sync from) and JSON-RPC (ground-truth oracle); set the host/cookie
 at the top of those files.
+
+## OpenTimestamps
+
+`bin/ots` makes and checks [OpenTimestamps](https://opentimestamps.org) proofs, with the
+reference client's commands and file format:
+
+```sh
+bin/ots stamp report.pdf          # report.pdf.ots, pending at the public calendars
+bin/ots upgrade report.pdf.ots    # hours later: the calendars' Bitcoin attestation
+bin/ots verify report.pdf.ots     # against this node's own block headers
+bin/ots info report.pdf.ots
+```
+
+`verify` trusts no explorer: it reads the header chain the node keeps
+(`~/.cl-consensus/bitcoind/headers.dat`), or `--headers FILE` (80-byte headers from height
+1).  From Lisp, load `cl-consensus/ots` and see `cl-consensus.ots` (`stamp`, `upgrade`,
+`verify`, `parse-ots`, `serialize-ots`, `info`).
 
 ## License
 
