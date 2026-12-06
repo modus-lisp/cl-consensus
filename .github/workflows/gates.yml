@@ -27,7 +27,7 @@ jobs:
       # line here.
       - name: Sibling checkouts
         run: |
-          for repo in natrium secp256k1-fast pagetree json-simple cl-transport bobbin; do
+          for repo in natrium secp256k1-fast pagetree json-simple cl-transport bobbin cl-tor cram seal; do
             git clone --depth 1 -q https://github.com/modus-lisp/$repo.git "$repo"
           done
 
