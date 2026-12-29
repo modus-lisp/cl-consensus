@@ -72,10 +72,16 @@
     (push id *listeners*)
     port))
 
+(defvar *refused* 0 "The last port REFUSED-PORT answered or passed over.")
 (defun refused-port ()
-  "A port nothing listens on (bound, then closed)."
-  (let ((l (cl-transport.sockets:tcp-listen :port 0)))
-    (prog1 (cl-transport.sockets:tcp-listener-port l) (cl-transport.sockets:tcp-listener-close l))))
+  "A port nothing listens on, another one each time, and that nothing will: a low one, which no listener is given
+   that asks for any (one bound and closed again may be the next listener's, here or in another process)."
+  (loop
+    (let ((c (nl:net-connect-start "127.0.0.1" (incf *refused*) :timeout 2)))
+      (nl:wait-until (lambda () (member (nl:netconn-state c) '(:open :failed))) :timeout 3)
+      (let ((state (nl:netconn-state c)))
+        (ignore-errors (nl:net-close c))
+        (when (eq state :failed) (return *refused*))))))
 
 (defvar *blackhole* nil "(listener . filler-conns) of the BLACKHOLE peer.")
 
